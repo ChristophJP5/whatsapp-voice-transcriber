@@ -1,0 +1,164 @@
+/**
+ * WhatsApp Web Bridge
+ * 
+ * Uses whatsapp-web.js to connect to WhatsApp Web, scan QR code,
+ * listen for voice messages, download audio, and emit events as JSON lines.
+ * 
+ * Communication: stdout JSON lines for Python consumption
+ * Control: stdin JSON commands from Python
+ */
+
+const { Client, LocalAuth, MessageTypes } = require('whatsapp-web.js');
+const QRCode = require('qrcode-terminal');
+const fs = require('fs');
+const path = require('path');
+const mime = require('mime-types');
+
+const TEMP_DIR = process.env.WA_TEMP_DIR || './temp';
+const SESSION_DIR = process.env.WA_SESSION_DIR || './.wa-session';
+
+// Ensure directories exist
+[TEMP_DIR, SESSION_DIR].forEach(d => {
+    if (!fs.existsSync(d)) fs.mkdirSync(d, { recursive: true });
+});
+
+function emit(event, data) {
+    const payload = JSON.stringify({ event, data, timestamp: Date.now() });
+    console.log(payload);
+}
+
+const client = new Client({
+    authStrategy: new LocalAuth({ dataPath: SESSION_DIR }),
+    puppeteer: {
+        headless: true,
+        args: [
+            '--no-sandbox',
+            '--disable-setuid-sandbox',
+            '--disable-dev-shm-usage',
+            '--disable-accelerated-2d-canvas',
+            '--no-first-run',
+            '--no-zygote',
+            '--single-process',
+            '--disable-gpu',
+        ],
+        executablePath: process.env.PUPPETEER_EXECUTABLE_PATH || undefined,
+    },
+});
+
+client.on('qr', (qr) => {
+    emit('qr', { qr });
+    QRCode.generate(qr, { small: true });
+});
+
+client.on('authenticated', () => {
+    emit('authenticated', {});
+});
+
+client.on('auth_failure', (msg) => {
+    emit('auth_failure', { message: msg });
+});
+
+client.on('ready', () => {
+    emit('ready', { info: 'WhatsApp Web client ready' });
+});
+
+client.on('disconnected', (reason) => {
+    emit('disconnected', { reason });
+    process.exit(0);
+});
+
+client.on('message_create', async (msg) => {
+    // Only process incoming messages (not from ourselves)
+    if (msg.fromMe) return;
+    
+    // Check if it's a voice message (PTT = push-to-talk / voice note)
+    const isVoice = msg.type === 'ptt' || msg.type === 'audio';
+    if (!isVoice) return;
+    
+    emit('voice_message', {
+        id: msg.id._serialized,
+        from: msg.from,
+        to: msg.to,
+        timestamp: msg.timestamp,
+        hasMedia: msg.hasMedia,
+        type: msg.type,
+    });
+    
+    if (!msg.hasMedia) {
+        emit('error', { id: msg.id._serialized, error: 'Message has no media' });
+        return;
+    }
+    
+    try {
+        const media = await msg.downloadMedia();
+        if (!media || !media.data) {
+            emit('error', { id: msg.id._serialized, error: 'Media download failed' });
+            return;
+        }
+        
+        const ext = mime.extension(media.mimetype) || 'ogg';
+        const filename = `${msg.id.id}.${ext}`;
+        const filepath = path.join(TEMP_DIR, filename);
+        
+        fs.writeFileSync(filepath, Buffer.from(media.data, 'base64'));
+        
+        emit('audio_downloaded', {
+            messageId: msg.id._serialized,
+            filepath,
+            mimetype: media.mimetype,
+            sender: msg.from,
+        });
+    } catch (err) {
+        emit('error', { id: msg.id._serialized, error: err.message });
+    }
+});
+
+// Handle stdin commands from Python
+const readline = require('readline');
+const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+
+rl.on('line', async (line) => {
+    try {
+        const cmd = JSON.parse(line);
+        
+        if (cmd.action === 'send') {
+            const { to, text } = cmd;
+            try {
+                await client.sendMessage(to, text);
+                emit('sent', { to, success: true });
+            } catch (err) {
+                emit('sent', { to, success: false, error: err.message });
+            }
+        }
+        
+        if (cmd.action === 'status') {
+            emit('status', {
+                ready: client.info !== undefined,
+                info: client.info ? { wid: client.info.wid._serialized } : null,
+            });
+        }
+        
+        if (cmd.action === 'quit') {
+            emit('shutdown', {});
+            await client.destroy();
+            process.exit(0);
+        }
+    } catch (e) {
+        emit('error', { error: 'Invalid command: ' + e.message });
+    }
+});
+
+// Graceful shutdown
+process.on('SIGINT', async () => {
+    emit('shutdown', {});
+    await client.destroy();
+    process.exit(0);
+});
+
+process.on('SIGTERM', async () => {
+    emit('shutdown', {});
+    await client.destroy();
+    process.exit(0);
+});
+
+client.initialize();

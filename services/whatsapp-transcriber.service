@@ -1,0 +1,18 @@
+[Unit]
+Description=WhatsApp Voice Message Transcription & Summary Daemon
+After=network.target
+
+[Service]
+Type=simple
+User=%I
+WorkingDirectory=/home/%I/projects/whatsapp-voice-transcriber
+Environment="PATH=/usr/local/bin:/usr/bin:/bin"
+Environment="PYTHONUNBUFFERED=1"
+ExecStart=/usr/bin/python3 /home/%I/projects/whatsapp-voice-transcriber/src/main.py --daemon --config /home/%I/projects/whatsapp-voice-transcriber/config.yaml
+Restart=on-failure
+RestartSec=10
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

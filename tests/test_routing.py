@@ -30,3 +30,19 @@ def test_neither_list(router):
     # No lists configured
     r = Router(config={"whitelist": [], "blacklist": []}, own_number="+499999")
     assert r.resolve_destination("+494444") == "+494444"
+
+def test_blacklist_not_whitelist():
+    r = Router(
+        config={"whitelist": [], "blacklist": ["+493333"], "whitelist_overrides_blacklist": True},
+        own_number="+499999",
+    )
+    assert r.resolve_destination("+493333") == "+499999"
+    assert r.resolve_destination("+494444") == "+494444"
+
+def test_whitelist_not_blacklist_override():
+    r = Router(
+        config={"whitelist": ["+491111"], "blacklist": ["+491111"], "whitelist_overrides_blacklist": False},
+        own_number="+499999",
+    )
+    # Blacklist wins when override is false
+    assert r.resolve_destination("+491111") == "+499999"

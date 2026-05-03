@@ -14,9 +14,10 @@ build/
 # Config (user-specific)
 config.yaml
 
-# Temp / Logs
+# Temp / Logs / Session
 temp/
 logs/
+.wa-session/
 *.log
 
 # Models (large files)
@@ -25,6 +26,10 @@ models/
 *.pt
 *.pth
 *.onnx
+
+# Node.js
+node_modules/
+package-lock.json
 
 # OS
 .DS_Store

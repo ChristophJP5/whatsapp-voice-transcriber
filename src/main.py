@@ -1,4 +1,6 @@
+import argparse
 import logging
+import signal
 import sys
 import time
 from pathlib import Path
@@ -8,6 +10,8 @@ from src.transcription import WhisperTranscriber
 from src.summarization import Summarizer
 from src.routing import Router
 from src.audio.processor import AudioProcessor
+from src.retry import RetryableTranscriber, RetryableSummarizer
+from src.integrations.whatsapp_bridge import WhatsAppBridge
 
 logging.basicConfig(
     level=logging.INFO,
@@ -18,55 +22,38 @@ logging.basicConfig(
 )
 logger = logging.getLogger("main")
 
-class VoiceMessageProcessor:
+class DaemonApp:
     def __init__(self, config: Config):
         self.config = config
         config.ensure_paths()
         
         self.audio_proc = AudioProcessor(config.paths.get("temp_dir", "./temp"))
-        self.transcriber = WhisperTranscriber(model_name=config.models.get("transcription", "large-v3"))
-        self.summarizer = Summarizer(
-            api_base=config.api.get("base_url", "http://localhost:11434/v1"),
-            api_key=config.api.get("api_key", ""),
-            model=config.api.get("model", config.models.get("summarization", "llama3")),
-            prompt=config.get_prompt("summarization"),
+        self.transcriber = RetryableTranscriber(
+            WhisperTranscriber(
+                model_name=config.models.get("transcription", "large-v3"),
+                chunk_length_minutes=config.behavior.get("chunk_length_minutes", 5.0),
+            ),
+            max_attempts=config.behavior.get("retry_attempts", 3),
+        )
+        self.summarizer = RetryableSummarizer(
+            Summarizer(
+                api_base=config.api.get("base_url", "http://localhost:11434/v1"),
+                api_key=config.api.get("api_key", ""),
+                model=config.api.get("model", config.models.get("summarization", "llama3")),
+                prompt=config.get_prompt("summarization"),
+            ),
+            max_attempts=config.behavior.get("retry_attempts", 3),
         )
         self.router = Router(
             config=config.__dict__["routing"],
             own_number=config.phone_number,
         )
+        
+        self.bridge: WhatsAppBridge = None
+        self._shutdown = False
+        self._pending_jobs = 0
     
-    def process(self, audio_path: str, sender: str) -> str:
-        logger.info(f"Processing voice from {sender}: {audio_path}")
-        
-        # 1. Convert audio
-        wav_path = self.audio_proc.convert_to_wav(audio_path)
-        
-        # 2. Check duration
-        duration = self.audio_proc.get_duration(wav_path)
-        max_minutes = self.config.behavior.get("max_audio_length_minutes", 10)
-        if duration > max_minutes * 60:
-            logger.warning(f"Audio too long: {duration:.0f}s > {max_minutes}min")
-            return f"Audio zu lang ({duration/60:.1f} Min). Maximum: {max_minutes} Min."
-        
-        # 3. Transcribe
-        transcription, language = self.transcriber.transcribe(wav_path)
-        
-        if not transcription.strip():
-            return "Keine Sprache erkannt."
-        
-        # 4. Summarize
-        summary = self.summarizer.summarize(transcription, language)
-        
-        # 5. Optional: voice description
-        voice_desc = None
-        if self.config.features.get("describe_voice", False):
-            voice_desc = self.summarizer.describe_voice(
-                transcription, language,
-                self.config.get_prompt("voice_description")
-            )
-        
-        # 6. Build response
+    def _build_response(self, transcription: str, summary: str, voice_desc: str = None) -> str:
         parts = ["Zusammenfassung:", summary]
         
         if voice_desc:
@@ -74,36 +61,223 @@ class VoiceMessageProcessor:
         
         parts += ["", "---", "Transkription:", transcription]
         
-        response = "\n".join(parts)
-        
-        # 7. Determine destination
-        destination = self.router.resolve_destination(sender)
-        
-        logger.info(f"Reply destination: {destination}")
-        
-        # 8. Cleanup
-        self.audio_proc.cleanup(wav_path)
-        
-        return response
+        return "\n".join(parts)
     
-    def send_reply(self, destination: str, message: str):
-        # TODO: Implement WhatsApp sending
-        logger.info(f"[MOCK SEND to {destination}]:\n{message}")
+    def _on_voice_message(self, audio_path: str, sender: str):
+        """Callback for incoming voice messages from WhatsApp."""
+        self._pending_jobs += 1
+        
+        try:
+            logger.info(f"[{self._pending_jobs}] Processing voice from {sender}")
+            
+            # 1. Convert audio
+            wav_path = self.audio_proc.convert_to_wav(audio_path)
+            
+            # 2. Check duration
+            duration = self.audio_proc.get_duration(wav_path)
+            max_minutes = self.config.behavior.get("max_audio_length_minutes", 10)
+            
+            if duration > max_minutes * 60:
+                msg = f"Audio zu lang ({duration/60:.1f} Min). Maximum: {max_minutes} Min."
+                self._send_reply(sender, msg)
+                self.audio_proc.cleanup(wav_path)
+                return
+            
+            # 3. Transcribe
+            transcription, language = self.transcriber.transcribe(
+                wav_path, 
+                max_audio_length_minutes=max_minutes,
+            )
+            
+            if not transcription.strip():
+                self._send_reply(sender, "Keine Sprache erkannt.")
+                self.audio_proc.cleanup(wav_path)
+                return
+            
+            # 4. Summarize
+            summary = self.summarizer.summarize(transcription, language)
+            
+            # 5. Optional: voice description
+            voice_desc = None
+            if self.config.features.get("describe_voice", False):
+                voice_desc = self.summarizer.describe_voice(
+                    transcription, language,
+                    self.config.get_prompt("voice_description")
+                )
+            
+            # 6. Build response
+            response = self._build_response(transcription, summary, voice_desc)
+            
+            # 7. Route and send
+            destination = self.router.resolve_destination(sender)
+            self._send_reply(destination, response)
+            
+            # 8. Cleanup
+            self.audio_proc.cleanup(wav_path)
+            if Path(audio_path).exists() and audio_path != wav_path:
+                self.audio_proc.cleanup(audio_path)
+            
+            logger.info(f"[{self._pending_jobs}] Done processing from {sender}")
+        
+        except Exception as e:
+            logger.error(f"[{self._pending_jobs}] Processing failed: {e}", exc_info=True)
+            try:
+                self._send_reply(self.config.phone_number, f"Fehler bei Verarbeitung von {sender}: {e}")
+            except Exception:
+                pass
+        
+        finally:
+            self._pending_jobs -= 1
+    
+    def _send_reply(self, destination: str, message: str):
+        """Send reply via WhatsApp bridge."""
+        if self.bridge and self.bridge.is_ready():
+            if "@" not in destination:
+                destination = f"{destination}@c.us"
+            success = self.bridge.send_message(destination, message)
+            if not success:
+                logger.error(f"Failed to send message to {destination}")
+        else:
+            logger.error("Bridge not ready, cannot send reply")
+    
+    def _on_qr(self, qr: str):
+        logger.info("=" * 60)
+        logger.info("SCAN QR CODE WITH WHATSAPP MOBILE APP")
+        logger.info("Settings → Linked Devices → Link a Device")
+        logger.info("=" * 60)
+    
+    def _on_ready(self):
+        logger.info("=" * 60)
+        logger.info("DAEMON READY — Listening for voice messages")
+        logger.info("=" * 60)
+    
+    def _signal_handler(self, signum, frame):
+        logger.info(f"Received signal {signum}, shutting down...")
+        self._shutdown = True
+        if self.bridge:
+            self.bridge.stop()
+        sys.exit(0)
+    
+    def run(self):
+        signal.signal(signal.SIGINT, self._signal_handler)
+        signal.signal(signal.SIGTERM, self._signal_handler)
+        
+        self.bridge = WhatsAppBridge(
+            temp_dir=self.config.paths.get("temp_dir", "./temp"),
+            session_dir="./.wa-session",
+            on_voice_message=self._on_voice_message,
+            on_qr=self._on_qr,
+            on_ready=self._on_ready,
+        )
+        
+        self.bridge.start()
+        
+        logger.info("Waiting for WhatsApp authentication...")
+        if not self.bridge.wait_for_ready(timeout=120):
+            logger.error("Timeout waiting for WhatsApp ready state")
+            self.bridge.stop()
+            return 1
+        
+        logger.info("Daemon running. Press Ctrl+C to stop.")
+        
+        while not self._shutdown:
+            time.sleep(1)
+        
+        return 0
+
+def process_single(config: Config, audio_path: str, sender: str):
+    """Process a single audio file (CLI demo mode)."""
+    config.ensure_paths()
+    
+    audio_proc = AudioProcessor(config.paths.get("temp_dir", "./temp"))
+    transcriber = RetryableTranscriber(
+        WhisperTranscriber(
+            model_name=config.models.get("transcription", "large-v3"),
+            chunk_length_minutes=config.behavior.get("chunk_length_minutes", 5.0),
+        ),
+        max_attempts=config.behavior.get("retry_attempts", 3),
+    )
+    summarizer = RetryableSummarizer(
+        Summarizer(
+            api_base=config.api.get("base_url", "http://localhost:11434/v1"),
+            api_key=config.api.get("api_key", ""),
+            model=config.api.get("model", config.models.get("summarization", "llama3")),
+            prompt=config.get_prompt("summarization"),
+        ),
+        max_attempts=config.behavior.get("retry_attempts", 3),
+    )
+    router = Router(config=config.__dict__["routing"], own_number=config.phone_number)
+    
+    try:
+        wav_path = audio_proc.convert_to_wav(audio_path)
+        duration = audio_proc.get_duration(wav_path)
+        
+        max_minutes = config.behavior.get("max_audio_length_minutes", 10)
+        if duration > max_minutes * 60:
+            print(f"Audio zu lang ({duration/60:.1f} Min). Maximum: {max_minutes} Min.")
+            return
+        
+        transcription, language = transcriber.transcribe(wav_path, max_audio_length_minutes=max_minutes)
+        
+        if not transcription.strip():
+            print("Keine Sprache erkannt.")
+            return
+        
+        summary = summarizer.summarize(transcription, language)
+        
+        voice_desc = None
+        if config.features.get("describe_voice", False):
+            voice_desc = summarizer.describe_voice(
+                transcription, language,
+                config.get_prompt("voice_description")
+            )
+        
+        parts = ["Zusammenfassung:", summary]
+        if voice_desc:
+            parts += ["", "---", "Stimmungsanalyse:", voice_desc]
+        parts += ["", "---", "Transkription:", transcription]
+        
+        destination = router.resolve_destination(sender)
+        
+        print("=" * 60)
+        print(f"Sender: {sender}")
+        print(f"Destination: {destination}")
+        print(f"Language: {language}")
+        print(f"Duration: {duration:.1f}s")
+        print("=" * 60)
+        print("\n".join(parts))
+        print("=" * 60)
+        print("[MOCK SEND to {}]".format(destination))
+        
+        audio_proc.cleanup(wav_path)
+    
+    except Exception as e:
+        logger.error(f"Processing failed: {e}", exc_info=True)
+        raise
 
 if __name__ == "__main__":
-    config = Config.from_yaml("config.yaml")
-    processor = VoiceMessageProcessor(config)
-    
-    # Demo mode — process a single file if provided
-    import argparse
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--audio", help="Path to audio file")
+    parser = argparse.ArgumentParser(description="WhatsApp Voice Message Transcriber")
+    parser.add_argument("--daemon", action="store_true", help="Run in daemon mode (requires WhatsApp)")
+    parser.add_argument("--audio", help="Path to audio file (single-file mode)")
     parser.add_argument("--sender", default="+49111111111", help="Sender phone number")
+    parser.add_argument("--config", default="config.yaml", help="Config file path")
     args = parser.parse_args()
     
-    if args.audio:
-        result = processor.process(args.audio, args.sender)
-        print(result)
+    try:
+        config = Config.from_yaml(args.config)
+    except FileNotFoundError:
+        print(f"Config not found: {args.config}")
+        print("Copy config.example.yaml to config.yaml and edit it.")
+        sys.exit(1)
+    
+    if args.daemon:
+        app = DaemonApp(config)
+        sys.exit(app.run())
+    elif args.audio:
+        process_single(config, args.audio, args.sender)
     else:
-        print("Usage: python src/main.py --audio <file> [--sender <number>]")
-        print("\nNo --audio provided. Set up WhatsApp integration for automatic mode.")
+        print("Usage:")
+        print("  python src/main.py --daemon              # Run daemon")
+        print("  python src/main.py --audio file.ogg      # Process single file")
+        print("  python src/main.py --audio file.ogg --sender +49176...")
+        sys.exit(1)
