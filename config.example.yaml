@@ -1,0 +1,29 @@
+phone_number: "+49123456789"
+send_to_self: true
+
+models:
+  transcription: "whisper-large-v3"
+  summarization: "llama3"
+
+api:
+  provider: "openai-compatible"  # Options: openai-compatible, ollama, none
+  base_url: "http://localhost:11434/v1"
+  api_key: ""
+  model: "llama3"
+
+features:
+  describe_voice: false
+
+routing:
+  whitelist: []      # e.g. ["+49176...", "+49177..."]
+  blacklist: []
+
+behavior:
+  whitelist_overrides_blacklist: true
+  max_audio_length_minutes: 10
+  chunk_length_minutes: 5
+  retry_attempts: 3
+
+paths:
+  temp_dir: "./temp"
+  log_dir: "./logs"
