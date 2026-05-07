@@ -14,7 +14,7 @@ class Summarizer:
     
     def summarize(self, transcription: str, language: str = "de") -> str:
         system_msg = self.prompt or "Fasse den folgenden Text prägnant zusammen."
-        user_msg = f"Sprache: {language}\n\n{transcription}"
+        user_msg = f"{transcription}"
         
         logger.info(f"Summarizing via {self.model} ({language})")
         
@@ -25,8 +25,8 @@ class Summarizer:
                     {"role": "system", "content": system_msg},
                     {"role": "user", "content": user_msg},
                 ],
-                temperature=0.3,
-                max_tokens=512,
+                temperature=0.2,
+                # max_tokens=1024,
             )
             summary = resp.choices[0].message.content.strip()
             logger.info("Summarization done")
@@ -48,8 +48,8 @@ class Summarizer:
                     {"role": "system", "content": prompt},
                     {"role": "user", "content": user_msg},
                 ],
-                temperature=0.3,
-                max_tokens=256,
+                temperature=0.2,
+                # max_tokens=1024,
             )
             return resp.choices[0].message.content.strip()
         except Exception as e:

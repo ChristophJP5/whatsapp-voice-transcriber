@@ -2,7 +2,7 @@ phone_number: "+49123456789"
 send_to_self: true
 
 models:
-  transcription: "small"  # Options: tiny, base, small, medium, large-v1/2/3
+  transcription: "primeline/whisper-large-v3-german"  # faster-whisper alias, local path, Hugging Face Whisper repo, or Qwen/Qwen3-ASR-0.6B
   summarization: "llama3"
 
 api:

@@ -1,10 +1,10 @@
 import json
 import logging
 import os
+import shutil
 import subprocess
 import sys
 import threading
-import time
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -19,7 +19,7 @@ class WhatsAppBridge:
     def __init__(self, 
                  temp_dir: str = "./temp",
                  session_dir: str = "./.wa-session",
-                 on_voice_message: Optional[Callable[[str, str], None]] = None,
+                 on_voice_message: Optional[Callable[..., None]] = None,
                  on_qr: Optional[Callable[[str], None]] = None,
                  on_ready: Optional[Callable[[], None]] = None):
         self.temp_dir = Path(temp_dir)
@@ -35,47 +35,58 @@ class WhatsAppBridge:
         self._reader_thread: Optional[threading.Thread] = None
         self._ready = threading.Event()
         self._lock = threading.Lock()
-        
-        # Find Chrome/Chromium
-        self._chrome_path = self._find_chrome()
-    
-    def _find_chrome(self) -> Optional[str]:
-        candidates = [
-            "/usr/bin/chromium",
-            "/usr/bin/chromium-browser",
-            "/usr/bin/google-chrome",
-            "/usr/bin/google-chrome-stable",
-            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-            "/Applications/Chromium.app/Contents/MacOS/Chromium",
-        ]
-        for c in candidates:
-            if os.path.exists(c):
-                logger.info(f"Found Chrome at: {c}")
-                return c
-        
-        # Try which
-        for cmd in ["chromium", "chromium-browser", "google-chrome", "chrome"]:
-            try:
-                result = subprocess.run(["which", cmd], capture_output=True, text=True, timeout=5)
-                if result.returncode == 0 and result.stdout.strip():
-                    path = result.stdout.strip()
-                    logger.info(f"Found Chrome via 'which {cmd}': {path}")
-                    return path
-            except Exception:
-                pass
-        
-        logger.warning("No Chrome/Chromium found. Puppeteer will use bundled version.")
+
+    def _configured_browser_path(self) -> Optional[str]:
+        browser_path = os.environ.get("PUPPETEER_EXECUTABLE_PATH", "").strip()
+        if browser_path:
+            logger.info(f"Using configured browser for Puppeteer: {browser_path}")
+            return browser_path
+
+        logger.info("Using Puppeteer's bundled browser")
         return None
     
     def _bridge_script_path(self) -> str:
         return str(Path(__file__).parent / "wa-bridge.js")
+
+    def _project_root(self) -> Path:
+        return Path(__file__).resolve().parents[2]
+
+    def _missing_node_dependency(self) -> Optional[str]:
+        node_modules = self._project_root() / "node_modules"
+        for package_name in ("whatsapp-web.js", "qrcode-terminal", "mime-types"):
+            package_json = node_modules / package_name / "package.json"
+            if not package_json.exists():
+                return package_name
+        return None
+
+    def _ensure_bridge_runtime(self):
+        if shutil.which("node") is None:
+            raise RuntimeError(
+                "Node.js is required for the WhatsApp Web bridge. Install Node.js and rerun the daemon."
+            )
+
+        missing_dependency = self._missing_node_dependency()
+        if missing_dependency:
+            raise RuntimeError(
+                "The WhatsApp integration uses a small Node.js bridge. "
+                f"Missing npm dependency '{missing_dependency}'. "
+                f"Run 'npm install' in {self._project_root()} and start again."
+            )
     
     def start(self):
+        self._ensure_bridge_runtime()
+
         env = os.environ.copy()
         env["WA_TEMP_DIR"] = str(self.temp_dir.absolute())
         env["WA_SESSION_DIR"] = str(self.session_dir.absolute())
-        if self._chrome_path:
-            env["PUPPETEER_EXECUTABLE_PATH"] = self._chrome_path
+        if "WA_HEADLESS" not in env:
+            env["WA_HEADLESS"] = "false" if sys.stdout.isatty() else "true"
+        logger.info(f"WhatsApp bridge headless mode: {env['WA_HEADLESS']}")
+        browser_path = self._configured_browser_path()
+        if browser_path:
+            env["PUPPETEER_EXECUTABLE_PATH"] = browser_path
+        else:
+            env.pop("PUPPETEER_EXECUTABLE_PATH", None)
         
         cmd = ["node", self._bridge_script_path()]
         
@@ -87,6 +98,7 @@ class WhatsAppBridge:
             stderr=subprocess.PIPE,
             text=True,
             env=env,
+            cwd=str(self._project_root()),
         )
         
         self._reader_thread = threading.Thread(target=self._read_loop, daemon=True)
@@ -117,14 +129,14 @@ class WhatsAppBridge:
         for line in self._process.stderr:
             line = line.strip()
             if line:
-                logger.debug(f"[Node stderr] {line}")
+                logger.info(f"[Node] {line}")
     
     def _handle_event(self, payload: dict):
         event = payload.get("event")
         data = payload.get("data", {})
         
         if event == "qr":
-            qr = data.get("qr", "")
+            qr = data.get("qr_ascii") or data.get("qr", "")
             logger.info("QR code received — scan with WhatsApp")
             if self.on_qr:
                 self.on_qr(qr)
@@ -150,11 +162,15 @@ class WhatsAppBridge:
         
         elif event == "audio_downloaded":
             filepath = data.get("filepath")
-            sender = data.get("sender")
+            chat_id = data.get("chatId") or data.get("sender")
+            sender = data.get("sender") or chat_id
             msg_id = data.get("messageId")
-            logger.info(f"Audio downloaded: {filepath} from {sender}")
+            logger.info(f"Audio downloaded: {filepath} from {sender} in chat {chat_id}")
             if self.on_voice_message:
-                self.on_voice_message(filepath, sender)
+                try:
+                    self.on_voice_message(filepath, chat_id, sender)
+                except TypeError:
+                    self.on_voice_message(filepath, chat_id)
         
         elif event == "sent":
             if data.get("success"):
@@ -166,7 +182,10 @@ class WhatsAppBridge:
             logger.error(f"Bridge error: {data}")
         
         elif event == "status":
-            logger.debug(f"Status: ready={data.get('ready')}")
+            logger.info(f"Bridge status: {data}")
+
+        elif event == "startup":
+            logger.info(f"Bridge startup: {data}")
     
     def send_message(self, to: str, text: str) -> bool:
         """Send a text message."""

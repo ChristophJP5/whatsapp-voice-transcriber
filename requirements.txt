@@ -1,4 +1,7 @@
 faster-whisper>=1.0.0
+transformers>=4.41.0
+torch>=2.2.0
+qwen-asr
 openai>=1.0.0
 pyyaml>=6.0
 requests>=2.31.0

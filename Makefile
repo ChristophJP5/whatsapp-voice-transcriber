@@ -7,6 +7,7 @@ NODE := node
 
 install: $(VENV_DIR)
 	$(PIP) install -r requirements.txt
+	npm install
 	$(NODE) -e "console.log('Node version:', process.version)"
 	@echo "Dependencies installed. Edit config.yaml and run 'make daemon' or 'make run'"
 
@@ -17,10 +18,10 @@ test:
 	PYTHONPATH=. $(PYTHON) -m pytest tests/ -v
 
 run:
-	PYTHONPATH=. $(PYTHON) src/main.py --audio $(FILE) --sender $(SENDER)
+	PYTHONPATH=. $(PYTHON) -m src.main --audio $(FILE) --sender $(SENDER)
 
 daemon:
-	PYTHONPATH=. $(PYTHON) src/main.py --daemon --config config.yaml
+	PYTHONPATH=. $(PYTHON) -m src.main --daemon --config config.yaml
 
 setup:
 	@test -f config.yaml || (cp config.example.yaml config.yaml && echo "Created config.yaml — please edit it!")

@@ -5,6 +5,9 @@ import sys
 import time
 from pathlib import Path
 
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
 from src.config import Config
 from src.transcription import WhisperTranscriber
 from src.summarization import Summarizer
@@ -21,6 +24,19 @@ logging.basicConfig(
     ],
 )
 logger = logging.getLogger("main")
+
+
+def build_router(config: Config) -> Router:
+    return Router(
+        config={
+            **config.routing,
+            "send_to_self": config.send_to_self,
+            "whitelist_overrides_blacklist": config.behavior.get(
+                "whitelist_overrides_blacklist", True
+            ),
+        },
+        own_number=config.phone_number,
+    )
 
 class DaemonApp:
     def __init__(self, config: Config):
@@ -44,10 +60,8 @@ class DaemonApp:
             ),
             max_attempts=config.behavior.get("retry_attempts", 3),
         )
-        self.router = Router(
-            config=config.__dict__["routing"],
-            own_number=config.phone_number,
-        )
+        logger.info(f"PROMPT: {config.get_prompt('summarization')}")
+        self.router = build_router(config)
         
         self.bridge: WhatsAppBridge = None
         self._shutdown = False
@@ -59,16 +73,18 @@ class DaemonApp:
         if voice_desc:
             parts += ["", "---", "Stimmungsanalyse:", voice_desc]
         
-        parts += ["", "---", "Transkription:", transcription]
+        parts += ["", "---", "","Transkription:", transcription]
+        parts += ["", "---", "","Local und DSGVO konform auf meinem MacBook transkribiert ;)"]
         
         return "\n".join(parts)
     
-    def _on_voice_message(self, audio_path: str, sender: str):
+    def _on_voice_message(self, audio_path: str, chat_id: str, sender: str = None):
         """Callback for incoming voice messages from WhatsApp."""
+        sender = sender or chat_id
         self._pending_jobs += 1
         
         try:
-            logger.info(f"[{self._pending_jobs}] Processing voice from {sender}")
+            logger.info(f"[{self._pending_jobs}] Processing voice from {sender} in chat {chat_id}")
             
             # 1. Convert audio
             wav_path = self.audio_proc.convert_to_wav(audio_path)
@@ -79,7 +95,7 @@ class DaemonApp:
             
             if duration > max_minutes * 60:
                 msg = f"Audio zu lang ({duration/60:.1f} Min). Maximum: {max_minutes} Min."
-                self._send_reply(sender, msg)
+                self._send_reply(chat_id, msg)
                 self.audio_proc.cleanup(wav_path)
                 return
             
@@ -90,7 +106,7 @@ class DaemonApp:
             )
             
             if not transcription.strip():
-                self._send_reply(sender, "Keine Sprache erkannt.")
+                self._send_reply(chat_id, "Keine Sprache erkannt.")
                 self.audio_proc.cleanup(wav_path)
                 return
             
@@ -109,7 +125,7 @@ class DaemonApp:
             response = self._build_response(transcription, summary, voice_desc)
             
             # 7. Route and send
-            destination = self.router.resolve_destination(sender)
+            destination = self.router.resolve_destination(sender, source_chat=chat_id)
             self._send_reply(destination, response)
             
             # 8. Cleanup
@@ -117,7 +133,7 @@ class DaemonApp:
             if Path(audio_path).exists() and audio_path != wav_path:
                 self.audio_proc.cleanup(audio_path)
             
-            logger.info(f"[{self._pending_jobs}] Done processing from {sender}")
+            logger.info(f"[{self._pending_jobs}] Done processing from {sender} in chat {chat_id}")
         
         except Exception as e:
             logger.error(f"[{self._pending_jobs}] Processing failed: {e}", exc_info=True)
@@ -141,10 +157,14 @@ class DaemonApp:
             logger.error("Bridge not ready, cannot send reply")
     
     def _on_qr(self, qr: str):
-        logger.info("=" * 60)
-        logger.info("SCAN QR CODE WITH WHATSAPP MOBILE APP")
-        logger.info("Settings → Linked Devices → Link a Device")
-        logger.info("=" * 60)
+        banner = "=" * 60
+        print(banner)
+        print("SCAN QR CODE WITH WHATSAPP MOBILE APP")
+        print("Settings -> Linked Devices -> Link a Device")
+        print(banner)
+        if qr:
+            print(qr)
+        sys.stdout.flush()
     
     def _on_ready(self):
         logger.info("=" * 60)
@@ -170,7 +190,11 @@ class DaemonApp:
             on_ready=self._on_ready,
         )
         
-        self.bridge.start()
+        try:
+            self.bridge.start()
+        except RuntimeError as exc:
+            logger.error(str(exc))
+            return 1
         
         logger.info("Waiting for WhatsApp authentication...")
         if not self.bridge.wait_for_ready(timeout=120):
@@ -206,7 +230,7 @@ def process_single(config: Config, audio_path: str, sender: str):
         ),
         max_attempts=config.behavior.get("retry_attempts", 3),
     )
-    router = Router(config=config.__dict__["routing"], own_number=config.phone_number)
+    router = build_router(config)
     
     try:
         wav_path = audio_proc.convert_to_wav(audio_path)
@@ -234,8 +258,9 @@ def process_single(config: Config, audio_path: str, sender: str):
         
         parts = ["Zusammenfassung:", summary]
         if voice_desc:
-            parts += ["", "---", "Stimmungsanalyse:", voice_desc]
+            parts += ["", "---","", "Stimmungsanalyse:", voice_desc]
         parts += ["", "---", "Transkription:", transcription]
+        parts += ["", "---", "","Local und DSGVO konform auf meinem MacBook transkribiert ;)"]
         
         destination = router.resolve_destination(sender)
         
@@ -277,7 +302,7 @@ if __name__ == "__main__":
         process_single(config, args.audio, args.sender)
     else:
         print("Usage:")
-        print("  python src/main.py --daemon              # Run daemon")
-        print("  python src/main.py --audio file.ogg      # Process single file")
-        print("  python src/main.py --audio file.ogg --sender +49176...")
+        print("  python -m src.main --daemon              # Run daemon")
+        print("  python -m src.main --audio file.ogg      # Process single file")
+        print("  python -m src.main --audio file.ogg --sender +49176...")
         sys.exit(1)
