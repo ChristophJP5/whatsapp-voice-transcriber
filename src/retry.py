@@ -71,6 +71,11 @@ class RetryableTranscriber:
                 logger.warning(f"Transcription attempt {attempt} failed: {e}. Retrying in {delay:.1f}s...")
                 time.sleep(delay)
 
+    def unload(self):
+        unload = getattr(self.transcriber, "unload", None)
+        if callable(unload):
+            unload()
+
 class RetryableSummarizer:
     """Wrapper around summarizer with retry logic."""
     
@@ -101,3 +106,36 @@ class RetryableSummarizer:
                 delay = 2.0 ** (attempt - 1)
                 logger.warning(f"Voice description attempt {attempt} failed: {e}. Retrying in {delay:.1f}s...")
                 time.sleep(delay)
+
+
+    def normalize(self, transcription: str, *args, **kwargs):
+        for attempt in range(1, self.max_attempts + 1):
+            try:
+                method = getattr(self.summarizer, "normalize", None)
+                if callable(method):
+                    return method(transcription, *args, **kwargs)
+                for name in ("normalize_transcription", "postprocess", "post_process"):
+                    method = getattr(self.summarizer, name, None)
+                    if callable(method):
+                        return method(transcription, *args, **kwargs)
+                return transcription
+            except Exception as e:
+                if attempt == self.max_attempts:
+                    logger.error(f"Normalization failed after {self.max_attempts} attempts: {e}")
+                    return transcription
+                delay = 2.0 ** (attempt - 1)
+                logger.warning(f"Normalization attempt {attempt}/{self.max_attempts} failed: {e}. Retrying in {delay:.1f}s...")
+                time.sleep(delay)
+
+    def normalize_transcription(self, transcription: str, *args, **kwargs):
+        return self.normalize(transcription, *args, **kwargs)
+
+    def postprocess(self, transcription: str, *args, **kwargs):
+        return self.normalize(transcription, *args, **kwargs)
+
+    def post_process(self, transcription: str, *args, **kwargs):
+        return self.normalize(transcription, *args, **kwargs)
+
+
+RetryableNormalizer = RetryableSummarizer
+RetryablePostProcessor = RetryableSummarizer

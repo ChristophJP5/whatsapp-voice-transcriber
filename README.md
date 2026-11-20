@@ -1,6 +1,6 @@
 # WhatsApp Voice Message Transcription & Summary Tool
 
-Local macOS tool that automatically transcribes incoming WhatsApp voice messages and replies with a structured summary + full transcription.
+Local tool (macOS and Linux, including Raspberry Pi) that automatically transcribes incoming WhatsApp voice messages and replies with a structured summary + full transcription.
 
 ## Features
 
@@ -27,12 +27,17 @@ python -m src.main
 
 ## Requirements
 
-- macOS (for WhatsApp integration options)
+- macOS or Linux (Raspberry Pi supported)
+- For WhatsApp integration options
 - Python 3.10+
 - Node.js 20+ for the WhatsApp Web bridge
 - Whisper model files (auto-downloaded on first run)
 - For Hugging Face Whisper repos: transformers + torch
 - For Qwen3-ASR models: qwen-asr
+
+## Memory Notes
+
+If you are using Ollama locally for summarization and want to reduce steady-state memory pressure, set `api.provider: ollama` and `api.keep_alive: "0s"` in [config.example.yaml](config.example.yaml). That uses Ollama's native API and unloads the summarizer model after each response instead of keeping it resident.
 
 ## WhatsApp Bridge
 
@@ -48,6 +53,7 @@ The `models.transcription` value accepts:
 - a local converted Whisper model path
 - a Hugging Face Whisper repository like `primeline/whisper-large-v3-german`
 - a Qwen3-ASR checkpoint like `Qwen/Qwen3-ASR-0.6B`
+- a Canary (transcribe.cpp) GGUF repository like `handy-computer/canary-180m-flash-gguf`
 
 ## Architecture
 

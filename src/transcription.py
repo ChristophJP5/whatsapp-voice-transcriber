@@ -1,6 +1,10 @@
 import logging
+import os
+import platform
 import re
 import time
+import gc
+import subprocess
 from pathlib import Path
 from typing import Optional, Tuple
 
@@ -73,10 +77,23 @@ class WhisperTranscriber:
         self.chunker = AudioChunker(chunk_length_seconds=chunk_length_minutes * 60)
         self._model = None
         self._backend = None
+        self._active_device = None
+        self._qwen_cpu_fallback_used = False
         self._transformers_generate_kwargs = {}
         self._load_model()
 
     def _load_model(self):
+        if self._is_canary_model():
+            try:
+                self._model = self._resolve_canary_model_path()
+                self._backend = "canary"
+                logger.info(f"Loaded ASR model via transcribe.cpp: {self._model}")
+                return
+            except Exception as exc:
+                raise RuntimeError(
+                    f"Failed to resolve Canary model '{self.model_name}': {exc}"
+                ) from exc
+
         if self._is_qwen_asr_model():
             try:
                 self._load_qwen_asr_model()
@@ -122,6 +139,18 @@ class WhisperTranscriber:
             f"Failed to load Whisper model '{self.model_name}' with faster-whisper: {faster_whisper_error}"
         ) from faster_whisper_error
 
+    def unload(self) -> None:
+        if self._model is None:
+            self._qwen_cpu_fallback_used = False
+            return
+
+        active_device = self._active_device
+        self._model = None
+        self._release_backend_memory(device=active_device)
+        self._active_device = None
+        self._qwen_cpu_fallback_used = False
+        logger.info("Unloaded transcription model: %s", self.model_name)
+
     def _load_faster_whisper_model(self):
         from faster_whisper import WhisperModel
 
@@ -133,14 +162,15 @@ class WhisperTranscriber:
         self._backend = "faster-whisper"
         logger.info(f"Loaded Whisper model via faster-whisper: {self.model_name}")
 
-    def _load_qwen_asr_model(self):
+    def _load_qwen_asr_model(self, preferred_device: Optional[str] = None):
         import torch
         from qwen_asr import Qwen3ASRModel
 
-        load_kwargs = self._build_qwen_asr_load_kwargs(torch)
+        load_kwargs = self._build_qwen_asr_load_kwargs(torch, preferred_device=preferred_device)
         self._model = Qwen3ASRModel.from_pretrained(self.model_name, **load_kwargs)
         self._backend = "qwen-asr"
-        logger.info(f"Loaded ASR model via qwen-asr: {self.model_name}")
+        self._active_device = load_kwargs["device_map"]
+        logger.info(f"Loaded ASR model via qwen-asr: {self.model_name} ({self._active_device})")
 
     def _load_transformers_model(self):
         import torch
@@ -267,8 +297,44 @@ class WhisperTranscriber:
         normalized_name = self.model_name.lower()
         return "qwen3-asr" in normalized_name or "qwen3_asr" in normalized_name
 
-    def _build_qwen_asr_load_kwargs(self, torch) -> dict:
-        resolved_device = self._resolve_torch_device(torch)
+    def _is_canary_model(self) -> bool:
+        normalized_name = self.model_name.lower()
+        return "canary" in normalized_name or normalized_name.endswith(".gguf") and "canary" in normalized_name
+
+    def _resolve_canary_model_path(self) -> str:
+        from pathlib import Path
+
+        candidate = Path(self.model_name)
+        if candidate.exists():
+            return str(candidate)
+
+        # Support Hugging Face repo ids like "handy-computer/canary-180m-flash-gguf"
+        if "/" in self.model_name and not self.model_name.startswith("http"):
+            try:
+                from huggingface_hub import hf_hub_download
+
+                return hf_hub_download(
+                    repo_id=self.model_name,
+                    filename="canary-180m-flash-Q4_K_M.gguf",
+                )
+            except Exception as exc:
+                raise RuntimeError(f"Could not download Canary model from '{self.model_name}': {exc}") from exc
+
+        if self.model_name.startswith("http"):
+            try:
+                from huggingface_hub import hf_hub_download
+
+                # Best-effort: treat the last path segment as a file name in the repo root
+                repo_id = self.model_name.split("huggingface.co/")[-1].split("/blob/")[0]
+                filename = self.model_name.split("/")[-1]
+                return hf_hub_download(repo_id=repo_id, filename=filename)
+            except Exception as exc:
+                raise RuntimeError(f"Could not download Canary model from URL '{self.model_name}': {exc}") from exc
+
+        raise FileNotFoundError(f"Canary model not found: {self.model_name}")
+
+    def _build_qwen_asr_load_kwargs(self, torch, preferred_device: Optional[str] = None) -> dict:
+        resolved_device = preferred_device or self._resolve_qwen_device(torch)
 
         if resolved_device == "cuda":
             dtype = getattr(torch, "bfloat16", getattr(torch, "float16", None))
@@ -282,6 +348,66 @@ class WhisperTranscriber:
             "dtype": dtype,
             "device_map": resolved_device,
         }
+
+    def _resolve_qwen_device(self, torch) -> str:
+        return self._resolve_torch_device(torch)
+
+    def _is_qwen_metal_oom_error(self, exc: Exception) -> bool:
+        error_text = str(exc)
+        normalized_error = error_text.lower()
+
+        return any(
+            marker in normalized_error
+            for marker in (
+                "metal performance shaders",
+                "insufficient memory",
+                "kiogpucommandbuffercallbackerroroutofmemory",
+                "command buffer exited with error status",
+                "mps",
+            )
+        )
+
+    def _should_fallback_qwen_to_cpu(self, exc: Exception) -> bool:
+        return (
+            self._backend == "qwen-asr"
+            and self.device == "auto"
+            and self._active_device == "mps"
+            and not self._qwen_cpu_fallback_used
+            and self._is_qwen_metal_oom_error(exc)
+        )
+
+    def _fallback_qwen_to_cpu(self) -> None:
+        logger.warning(
+            "Qwen ASR hit a Metal/MPS memory error; reloading on CPU and retrying the transcription once"
+        )
+        self._model = None
+        self._release_backend_memory(device="mps")
+        self._load_qwen_asr_model(preferred_device="cpu")
+        self._qwen_cpu_fallback_used = True
+
+    def _release_backend_memory(self, device: Optional[str] = None) -> None:
+        gc.collect()
+
+        active_device = device or self._active_device
+        if active_device != "mps":
+            return
+
+        try:
+            import torch
+
+            mps_module = getattr(torch, "mps", None)
+            if mps_module is None:
+                return
+
+            synchronize = getattr(mps_module, "synchronize", None)
+            if callable(synchronize):
+                synchronize()
+
+            empty_cache = getattr(mps_module, "empty_cache", None)
+            if callable(empty_cache):
+                empty_cache()
+        except Exception as exc:
+            logger.debug("Failed to release MPS memory cleanly: %s", exc)
 
     def _resolve_torch_device(self, torch) -> str:
         if self.device != "auto":
@@ -316,6 +442,9 @@ class WhisperTranscriber:
 
         if self._backend == "qwen-asr":
             return self._run_qwen_asr_transcription(chunk_path)
+
+        if self._backend == "canary":
+            return self._run_canary_transcription(chunk_path)
 
         raise RuntimeError("Unknown transcription backend")
 
@@ -390,7 +519,42 @@ class WhisperTranscriber:
 
         return detection_result, detected_language
 
+    def _run_canary_transcription(self, chunk_path: str) -> Tuple[str, str]:
+        model_path = self._model
+        transcribe_binary = os.environ.get("TRANSCRIBE_CLI", "transcribe-cli")
+        cmd = [transcribe_binary]
+        # Prefer CPU on non-macOS platforms (e.g. Raspberry Pi Linux) where
+        # Metal/CUDA backends are unavailable.
+        if platform.system().lower() != "darwin":
+            cmd += ["--backend", "cpu"]
+        cmd += ["-m", str(model_path), str(chunk_path)]
+        try:
+            result = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+        except FileNotFoundError as exc:
+            raise RuntimeError(
+                "transcribe-cli not found. Install transcribe.cpp: https://github.com/handy-computer/transcribe.cpp"
+            ) from exc
+        if result.returncode != 0:
+            raise RuntimeError(f"transcribe-cli failed: {result.stderr.strip() or result.stdout.strip()}")
+        text = (result.stdout or "").strip()
+        return text, self._default_language()
+
     def _split_audio(self, audio_path: str, output_dir: str):
+        if self._backend == "canary":
+            if self.chunker.chunk_length > 40.0:
+                overlap_seconds = min(self.chunker.overlap, 2.0)
+                chunk_length_seconds = 38.0
+                logger.info(
+                    "Canary backend limits effective chunk size to 40s; overriding configured %.1fs",
+                    self.chunker.chunk_length,
+                )
+                canary_chunker = AudioChunker(
+                    chunk_length_seconds=chunk_length_seconds,
+                    overlap_seconds=overlap_seconds,
+                )
+                return canary_chunker.split(audio_path, output_dir)
+            return self.chunker.split(audio_path, output_dir)
+
         if self._backend != "transformers" or self.chunker.chunk_length <= TRANSFORMERS_MAX_CHUNK_SECONDS:
             return self.chunker.split(audio_path, output_dir)
 
@@ -468,54 +632,65 @@ class WhisperTranscriber:
         return f"{accumulated_text} {remainder}"
 
     def transcribe(self, audio_path: str, max_audio_length_minutes: Optional[float] = None) -> Tuple[str, str]:
-        if self._model is None:
-            raise RuntimeError("Model not loaded")
+        try:
+            if getattr(self, "_model", None) is None:
+                logger.info("Reloading transcription model on demand: %s", self.model_name)
+                self._load_model()
 
-        audio_path = Path(audio_path)
-        if not audio_path.exists():
-            raise FileNotFoundError(f"Audio file not found: {audio_path}")
+            audio_path = Path(audio_path)
+            if not audio_path.exists():
+                raise FileNotFoundError(f"Audio file not found: {audio_path}")
 
-        duration = self.chunker.get_duration(str(audio_path))
-        if max_audio_length_minutes and duration > max_audio_length_minutes * 60:
-            raise ValueError(f"Audio too long: {duration/60:.1f}min > {max_audio_length_minutes}min limit")
+            duration = self.chunker.get_duration(str(audio_path))
+            if max_audio_length_minutes and duration > max_audio_length_minutes * 60:
+                raise ValueError(f"Audio too long: {duration/60:.1f}min > {max_audio_length_minutes}min limit")
 
-        chunks_dir = audio_path.parent / "chunks"
-        chunks = self._split_audio(str(audio_path), str(chunks_dir))
+            chunks_dir = audio_path.parent / "chunks"
+            chunks = self._split_audio(str(audio_path), str(chunks_dir))
 
-        logger.info(f"Transcribing {len(chunks)} chunk(s) from {audio_path}")
-        start = time.time()
+            logger.info(f"Transcribing {len(chunks)} chunk(s) from {audio_path}")
+            start = time.time()
 
-        transcription = ""
-        detected_language = None
+            transcription = ""
+            detected_language = None
 
-        for i, chunk_path in enumerate(chunks):
-            logger.debug(f"Transcribing chunk {i+1}/{len(chunks)}: {chunk_path}")
+            try:
+                for i, chunk_path in enumerate(chunks):
+                    logger.debug(f"Transcribing chunk {i+1}/{len(chunks)}: {chunk_path}")
 
-            if self._backend == "transformers" and detected_language:
-                result = self._model(
-                    chunk_path,
-                    **self._build_transformers_kwargs(language=detected_language),
-                )
-                if isinstance(result, dict):
-                    chunk_text = (result.get("text") or "").strip()
-                    chunk_language = detected_language
-                else:
-                    chunk_text = str(result).strip()
-                    chunk_language = detected_language
-            else:
-                chunk_text, chunk_language = self._transcribe_chunk(chunk_path)
-            transcription = self._merge_chunk_text(transcription, chunk_text)
+                    if self._backend == "transformers" and detected_language:
+                        result = self._model(
+                            chunk_path,
+                            **self._build_transformers_kwargs(language=detected_language),
+                        )
+                        if isinstance(result, dict):
+                            chunk_text = (result.get("text") or "").strip()
+                            chunk_language = detected_language
+                        else:
+                            chunk_text = str(result).strip()
+                            chunk_language = detected_language
+                    else:
+                        chunk_text, chunk_language = self._transcribe_chunk(chunk_path)
+                    transcription = self._merge_chunk_text(transcription, chunk_text)
 
-            if detected_language is None:
-                detected_language = self._normalize_transformers_language(chunk_language) or self._default_language()
+                    if detected_language is None:
+                        detected_language = self._normalize_transformers_language(chunk_language) or self._default_language()
 
-            logger.debug(f"Chunk {i+1} done: {len(chunk_text)} chars")
-        detected_language = detected_language or self._default_language()
+                    logger.debug(f"Chunk {i+1} done: {len(chunk_text)} chars")
+            finally:
+                if len(chunks) > 1:
+                    self.chunker.cleanup(chunks)
 
-        if len(chunks) > 1:
-            self.chunker.cleanup(chunks)
+            detected_language = detected_language or self._default_language()
 
-        elapsed = time.time() - start
-        logger.info(f"Transcription done in {elapsed:.1f}s (lang: {detected_language}, {len(transcription)} chars)")
+            elapsed = time.time() - start
+            logger.info(f"Transcription done in {elapsed:.1f}s (lang: {detected_language}, {len(transcription)} chars)")
 
-        return transcription, detected_language
+            return transcription, detected_language
+        except Exception as exc:
+            if self._should_fallback_qwen_to_cpu(exc):
+                self._fallback_qwen_to_cpu()
+                return self.transcribe(audio_path, max_audio_length_minutes)
+            raise
+        finally:
+            self._release_backend_memory()

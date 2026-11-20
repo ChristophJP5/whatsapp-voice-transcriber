@@ -13,6 +13,7 @@ const QRCode = require('qrcode-terminal');
 const fs = require('fs');
 const path = require('path');
 const mime = require('mime-types');
+const { resolveMessageContext } = require('./message_metadata');
 
 const TEMP_DIR = process.env.WA_TEMP_DIR || './temp';
 const SESSION_DIR = process.env.WA_SESSION_DIR || './.wa-session';
@@ -97,8 +98,7 @@ client.on('disconnected', (reason) => {
 });
 
 client.on('message_create', async (msg) => {
-    const chatId = msg.from;
-    const sender = msg.author || msg.from;
+    const { chatId, sender } = resolveMessageContext(msg);
 
     // Log every message_create so we can debug self-messages
     emit('status', {

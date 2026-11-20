@@ -2,14 +2,16 @@ phone_number: "+49123456789"
 send_to_self: true
 
 models:
-  transcription: "primeline/whisper-large-v3-german"  # faster-whisper alias, local path, Hugging Face Whisper repo, or Qwen/Qwen3-ASR-0.6B
-  summarization: "llama3"
+  transcription: "handy-computer/canary-180m-flash-gguf"  # Canary 180M Flash (transcribe.cpp), GGUF
+  summarization: "hf.co/LiquidAI/LFM3-1.7B-GGUF:Q4_K_M"  # LFM3 1.7B (llama.cpp/Ollama)
+  normalization: "hf.co/superwhisper/s1-mini-GGUF:Q4_K_M"  # S1-mini text normalizer (post-transcription)
 
 api:
-  provider: "openai-compatible"  # Options: openai-compatible, ollama, none
+  provider: "openai-compatible"  # Use "ollama" for the native Ollama API with keep_alive control
   base_url: "http://localhost:11434/v1"
   api_key: ""
   model: "llama3"
+  keep_alive: null  # e.g. "0s" to unload the Ollama summarizer model right after each response
 
 features:
   describe_voice: false

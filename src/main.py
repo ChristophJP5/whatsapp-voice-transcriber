@@ -57,6 +57,19 @@ class DaemonApp:
                 api_key=config.api.get("api_key", ""),
                 model=config.api.get("model", config.models.get("summarization", "llama3")),
                 prompt=config.get_prompt("summarization"),
+                provider=config.api.get("provider", "openai-compatible"),
+                keep_alive=config.api.get("keep_alive"),
+            ),
+            max_attempts=config.behavior.get("retry_attempts", 3),
+        )
+        self.normalizer = RetryableSummarizer(
+            Summarizer(
+                api_base=config.api.get("base_url", "http://localhost:11434/v1"),
+                api_key=config.api.get("api_key", ""),
+                model=config.models.get("normalization", config.models.get("postprocessing", "hf.co/superwhisper/s1-mini-GGUF:Q4_K_M")),
+                prompt="",
+                provider=config.api.get("provider", "openai-compatible"),
+                keep_alive=config.api.get("keep_alive"),
             ),
             max_attempts=config.behavior.get("retry_attempts", 3),
         )
@@ -74,10 +87,37 @@ class DaemonApp:
             parts += ["", "---", "Stimmungsanalyse:", voice_desc]
         
         parts += ["", "---", "","Transkription:", transcription]
-        parts += ["", "---", "","Local und DSGVO konform auf meinem MacBook transkribiert ;)"]
+        parts += ["", "---", "","Lokal DSGVO konform auf meinem MacBook transkribiert und zusammengesetzt ;)"]
         
         return "\n".join(parts)
     
+    def _resolve_normalizer(self):
+        for attr in ("normalizer", "postprocessor", "post_processor", "text_normalizer", "normaliser"):
+            obj = getattr(self, attr, None)
+            if obj is None:
+                continue
+            for method_name in ("normalize", "normalize_transcription", "postprocess", "post_process", "clean", "process", "run"):
+                if callable(getattr(obj, method_name, None)):
+                    return obj, method_name
+        return None, None
+
+    def _normalize_transcription(self, transcription: str) -> str:
+        obj, method_name = self._resolve_normalizer()
+        if obj is None:
+            return transcription
+        try:
+            result = getattr(obj, method_name)(transcription)
+        except TypeError:
+            try:
+                result = getattr(obj, method_name)(transcription, "de")
+            except Exception:
+                result = transcription
+        except Exception:
+            result = transcription
+        if result is None:
+            return transcription
+        return result
+
     def _on_voice_message(self, audio_path: str, chat_id: str, sender: str = None):
         """Callback for incoming voice messages from WhatsApp."""
         sender = sender or chat_id
@@ -104,12 +144,16 @@ class DaemonApp:
                 wav_path, 
                 max_audio_length_minutes=max_minutes,
             )
+            self.transcriber.unload()
             
             if not transcription.strip():
                 self._send_reply(chat_id, "Keine Sprache erkannt.")
                 self.audio_proc.cleanup(wav_path)
                 return
-            
+
+            # 3b. Normalize transcription (S1-mini) directly after transcription
+            transcription = self._normalize_transcription(transcription)
+
             # 4. Summarize
             summary = self.summarizer.summarize(transcription, language)
             
@@ -227,6 +271,19 @@ def process_single(config: Config, audio_path: str, sender: str):
             api_key=config.api.get("api_key", ""),
             model=config.api.get("model", config.models.get("summarization", "llama3")),
             prompt=config.get_prompt("summarization"),
+            provider=config.api.get("provider", "openai-compatible"),
+            keep_alive=config.api.get("keep_alive"),
+        ),
+        max_attempts=config.behavior.get("retry_attempts", 3),
+    )
+    normalizer = RetryableSummarizer(
+        Summarizer(
+            api_base=config.api.get("base_url", "http://localhost:11434/v1"),
+            api_key=config.api.get("api_key", ""),
+            model=config.models.get("normalization", config.models.get("postprocessing", "hf.co/superwhisper/s1-mini-GGUF:Q4_K_M")),
+            prompt="",
+            provider=config.api.get("provider", "openai-compatible"),
+            keep_alive=config.api.get("keep_alive"),
         ),
         max_attempts=config.behavior.get("retry_attempts", 3),
     )
@@ -242,11 +299,16 @@ def process_single(config: Config, audio_path: str, sender: str):
             return
         
         transcription, language = transcriber.transcribe(wav_path, max_audio_length_minutes=max_minutes)
+        transcriber.unload()
         
         if not transcription.strip():
             print("Keine Sprache erkannt.")
             return
-        
+
+        transcription = normalizer.normalize(transcription) if hasattr(normalizer, "normalize") else transcription
+        if not transcription:
+            transcription = transcription or ""
+
         summary = summarizer.summarize(transcription, language)
         
         voice_desc = None
@@ -260,7 +322,7 @@ def process_single(config: Config, audio_path: str, sender: str):
         if voice_desc:
             parts += ["", "---","", "Stimmungsanalyse:", voice_desc]
         parts += ["", "---", "Transkription:", transcription]
-        parts += ["", "---", "","Local und DSGVO konform auf meinem MacBook transkribiert ;)"]
+        parts += ["", "---", "","Lokal DSGVO konform auf meinem MacBook transkribiert und zusammengesetzt ;)"]
         
         destination = router.resolve_destination(sender)
         

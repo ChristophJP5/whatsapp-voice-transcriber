@@ -84,6 +84,166 @@ def test_uses_qwen_asr_backend_for_qwen_model(monkeypatch, tmp_path):
     assert language == "de"
 
 
+def test_qwen_auto_device_prefers_mps_when_available():
+    transcriber = WhisperTranscriber.__new__(WhisperTranscriber)
+    transcriber.device = "auto"
+
+    torch = ModuleType("torch")
+    torch.cuda = SimpleNamespace(is_available=lambda: False)
+    torch.backends = SimpleNamespace(mps=SimpleNamespace(is_available=lambda: True))
+
+    assert WhisperTranscriber._resolve_qwen_device(transcriber, torch) == "mps"
+
+
+def test_qwen_explicit_mps_device_is_preserved():
+    transcriber = WhisperTranscriber.__new__(WhisperTranscriber)
+    transcriber.device = "mps"
+
+    torch = ModuleType("torch")
+    torch.cuda = SimpleNamespace(is_available=lambda: False)
+    torch.backends = SimpleNamespace(mps=SimpleNamespace(is_available=lambda: True))
+
+    assert WhisperTranscriber._resolve_qwen_device(transcriber, torch) == "mps"
+
+
+def test_qwen_retries_on_cpu_after_metal_oom(monkeypatch, tmp_path):
+    monkeypatch.setattr("src.transcription.AudioChunker", DummyChunker)
+
+    audio_file = tmp_path / "sample.wav"
+    audio_file.write_bytes(b"wav")
+
+    transcriber = WhisperTranscriber.__new__(WhisperTranscriber)
+    transcriber.model_name = "Qwen/Qwen3-ASR-0.6B"
+    transcriber.device = "auto"
+    transcriber.chunker = DummyChunker()
+    transcriber._backend = "qwen-asr"
+    transcriber._active_device = "mps"
+    transcriber._qwen_cpu_fallback_used = False
+    transcriber._default_language = lambda: "de"
+    transcriber._split_audio = lambda audio_path, output_dir: [str(audio_file)]
+
+    attempts = []
+
+    def fake_transcribe_chunk(chunk_path):
+        attempts.append(transcriber._active_device)
+        if transcriber._active_device == "mps":
+            raise RuntimeError(
+                "Error: command buffer exited with error status. Insufficient Memory (00000008:kIOGPUCommandBufferCallbackErrorOutOfMemory)"
+            )
+        return ("Hallo nach CPU-Fallback", "de")
+
+    fallback_calls = []
+
+    def fake_fallback():
+        fallback_calls.append(True)
+        transcriber._active_device = "cpu"
+        transcriber._qwen_cpu_fallback_used = True
+
+    transcriber._transcribe_chunk = fake_transcribe_chunk
+    transcriber._fallback_qwen_to_cpu = fake_fallback
+
+    transcription, language = WhisperTranscriber.transcribe(transcriber, str(audio_file))
+
+    assert attempts == ["mps", "cpu"]
+    assert fallback_calls == [True]
+    assert transcription == "Hallo nach CPU-Fallback"
+    assert language == "de"
+
+
+def test_releases_mps_cache_after_transcription(monkeypatch, tmp_path):
+    monkeypatch.setattr("src.transcription.AudioChunker", DummyChunker)
+
+    torch_mps = SimpleNamespace(
+        synchronize=lambda: calls.append("sync"),
+        empty_cache=lambda: calls.append("empty"),
+    )
+    torch = ModuleType("torch")
+    torch.mps = torch_mps
+    monkeypatch.setitem(sys.modules, "torch", torch)
+
+    audio_file = tmp_path / "sample.wav"
+    audio_file.write_bytes(b"wav")
+
+    transcriber = WhisperTranscriber.__new__(WhisperTranscriber)
+    transcriber.model_name = "Qwen/Qwen3-ASR-0.6B"
+    transcriber.device = "auto"
+    transcriber.chunker = DummyChunker()
+    transcriber._backend = "qwen-asr"
+    transcriber._active_device = "mps"
+    transcriber._qwen_cpu_fallback_used = False
+    transcriber._model = object()
+    transcriber._default_language = lambda: "de"
+    transcriber._split_audio = lambda audio_path, output_dir: [str(audio_file)]
+    transcriber._transcribe_chunk = lambda chunk_path: ("Hallo", "de")
+
+    calls = []
+
+    transcription, language = WhisperTranscriber.transcribe(transcriber, str(audio_file))
+
+    assert transcription == "Hallo"
+    assert language == "de"
+    assert calls == ["sync", "empty"]
+
+
+def test_unload_drops_model_and_resets_qwen_state(monkeypatch):
+    calls = []
+
+    monkeypatch.setattr("src.transcription.gc.collect", lambda: calls.append("gc"))
+
+    torch_mps = SimpleNamespace(
+        synchronize=lambda: calls.append("sync"),
+        empty_cache=lambda: calls.append("empty"),
+    )
+    torch = ModuleType("torch")
+    torch.mps = torch_mps
+    monkeypatch.setitem(sys.modules, "torch", torch)
+
+    transcriber = WhisperTranscriber.__new__(WhisperTranscriber)
+    transcriber.model_name = "Qwen/Qwen3-ASR-0.6B"
+    transcriber._model = object()
+    transcriber._active_device = "mps"
+    transcriber._qwen_cpu_fallback_used = True
+
+    WhisperTranscriber.unload(transcriber)
+
+    assert transcriber._model is None
+    assert transcriber._active_device is None
+    assert transcriber._qwen_cpu_fallback_used is False
+    assert calls == ["gc", "sync", "empty"]
+
+
+def test_transcribe_reloads_model_after_unload(tmp_path):
+    audio_file = tmp_path / "sample.wav"
+    audio_file.write_bytes(b"wav")
+
+    transcriber = WhisperTranscriber.__new__(WhisperTranscriber)
+    transcriber.model_name = "Qwen/Qwen3-ASR-0.6B"
+    transcriber.device = "auto"
+    transcriber.chunker = DummyChunker()
+    transcriber._backend = "qwen-asr"
+    transcriber._model = None
+    transcriber._active_device = None
+    transcriber._qwen_cpu_fallback_used = False
+    transcriber._default_language = lambda: "de"
+    transcriber._split_audio = lambda audio_path, output_dir: [str(audio_file)]
+    transcriber._release_backend_memory = lambda device=None: None
+
+    load_calls = []
+
+    def fake_load_model():
+        load_calls.append("load")
+        transcriber._model = object()
+
+    transcriber._load_model = fake_load_model
+    transcriber._transcribe_chunk = lambda chunk_path: ("Neu geladen", "de")
+
+    transcription, language = WhisperTranscriber.transcribe(transcriber, str(audio_file))
+
+    assert load_calls == ["load"]
+    assert transcription == "Neu geladen"
+    assert language == "de"
+
+
 def test_falls_back_to_transformers_for_huggingface_model(monkeypatch, tmp_path):
     class FailingWhisperModel:
         def __init__(self, *args, **kwargs):
