@@ -3,6 +3,8 @@ import time
 from functools import wraps
 from typing import Callable, Optional, Type
 
+from src.normalization import TranscriptNormalizer
+
 logger = logging.getLogger(__name__)
 
 def retry(
@@ -108,17 +110,25 @@ class RetryableSummarizer:
                 time.sleep(delay)
 
 
-    def normalize(self, transcription: str, *args, **kwargs):
+class RetryableNormalizer:
+    """Wrapper around the transcript normalizer with retry logic.
+
+    Normalization is an enhancement: when every attempt fails, the raw
+    transcript is returned so the message still reaches the user.
+    """
+
+    def __init__(self, normalizer: TranscriptNormalizer, max_attempts: int = 3):
+        assert normalizer is not None, "normalizer must not be None"
+        assert max_attempts >= 1, "max_attempts must be at least 1"
+        self.normalizer = normalizer
+        self.max_attempts = max_attempts
+
+    def normalize(self, transcription: str) -> str:
+        assert transcription is not None, "transcription must not be None"
         for attempt in range(1, self.max_attempts + 1):
             try:
-                method = getattr(self.summarizer, "normalize", None)
-                if callable(method):
-                    return method(transcription, *args, **kwargs)
-                for name in ("normalize_transcription", "postprocess", "post_process"):
-                    method = getattr(self.summarizer, name, None)
-                    if callable(method):
-                        return method(transcription, *args, **kwargs)
-                return transcription
+                result = self.normalizer.normalize(transcription)
+                return result if result else transcription
             except Exception as e:
                 if attempt == self.max_attempts:
                     logger.error(f"Normalization failed after {self.max_attempts} attempts: {e}")
@@ -126,16 +136,5 @@ class RetryableSummarizer:
                 delay = 2.0 ** (attempt - 1)
                 logger.warning(f"Normalization attempt {attempt}/{self.max_attempts} failed: {e}. Retrying in {delay:.1f}s...")
                 time.sleep(delay)
+        raise RuntimeError("Normalization retry loop ended without a result")
 
-    def normalize_transcription(self, transcription: str, *args, **kwargs):
-        return self.normalize(transcription, *args, **kwargs)
-
-    def postprocess(self, transcription: str, *args, **kwargs):
-        return self.normalize(transcription, *args, **kwargs)
-
-    def post_process(self, transcription: str, *args, **kwargs):
-        return self.normalize(transcription, *args, **kwargs)
-
-
-RetryableNormalizer = RetryableSummarizer
-RetryablePostProcessor = RetryableSummarizer

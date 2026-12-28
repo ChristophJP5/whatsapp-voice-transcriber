@@ -1,0 +1,26 @@
+[Unit]
+Description=llama.cpp OpenAI-compatible server for the summarizer
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Binaries come from the llama.cpp release tarball for the host architecture.
+# v1.0.0 ships no binaries; its release notes point at the matching nightly
+# build, e.g. llama-b12359-bin-ubuntu-arm64.tar.gz.
+#
+# --repeat-penalty 1.1: llama-server defaults to 1.0 (off) and its built-in
+# `repeat_last_n` is 64 tokens, while these summaries are ~120 tokens. A 1B model
+# then drops clauses it has already covered. Measured on the same prompt and the
+# same greedy decode, the Stau message kept "Essen warm machen" with 1.1 and lost
+# it with 1.0.
+ExecStart=/opt/llama.cpp/llama-server --host 127.0.0.1 --port 8080 -m %h/models/gemma-3-1b-it-UD-Q8_K_XL.gguf -c 4096 -t 4 --jinja --alias gemma-3-1b-it --repeat-penalty 1.1
+Environment="LD_LIBRARY_PATH=/opt/llama.cpp"
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=20
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target

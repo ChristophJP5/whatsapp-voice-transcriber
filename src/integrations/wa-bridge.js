@@ -168,9 +168,11 @@ rl.on('line', async (line) => {
         const cmd = JSON.parse(line);
 
         if (cmd.action === 'send') {
-            const { to, text } = cmd;
+            const { to, text, replyTo, messageId, quotedMessageId } = cmd;
+            const quoted = replyTo || messageId || quotedMessageId;
             try {
-                await client.sendMessage(to, text);
+                const options = quoted ? { quotedMessageId: quoted } : undefined;
+                await client.sendMessage(to, text, options);
                 emit('sent', { to, success: true });
             } catch (err) {
                 emit('sent', { to, success: false, error: formatError(err) });

@@ -36,6 +36,35 @@ class Config:
             paths=raw.get("paths", {}),
             _config_path=str(path),
         )
+
+    @property
+    def language(self) -> Optional[str]:
+        return self.models.get("language")
+
+    @property
+    def normalize_transcription(self) -> bool:
+        """Runs the cleanup pass between transcription and summarization."""
+        return self.features.get("normalize_transcription", True)
+
+    @property
+    def remove_background_noise(self) -> bool:
+        """Runs DeepFilterNet on the converted audio before transcription."""
+        return self.features.get("remove_background_noise", True)
+
+    @property
+    def deep_filter_binary(self) -> Optional[str]:
+        """Explicit path to deep-filter; empty means look in bin/ and PATH."""
+        return self.paths.get("deep_filter_binary") or None
+
+    @property
+    def transcription_enabled(self) -> bool:
+        """Whether voice transcription is enabled."""
+        return self.features.get("transcription", self.features.get("transcribe", True))
+
+    @property
+    def transcribe(self) -> bool:
+        """Alias for transcription_enabled."""
+        return self.transcription_enabled
     
     def get_prompt(self, name: str) -> str:
         prompts_dir = Path(__file__).parent / "prompts"

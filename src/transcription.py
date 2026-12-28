@@ -19,6 +19,18 @@ REQUIRED_WHISPER_GENERATION_CONFIG_ATTRS = (
     "suppress_tokens",
 )
 
+# Model families that transcribe-cli runs. The backend tag stays "canary"
+# because the invocation is identical for both; only the GGUF differs.
+TRANSCRIBE_CLI_MODEL_MARKERS = ("canary", "cohere-transcribe")
+
+# Canary has no language detection. Cohere Transcribe 2 can detect it, but the
+# language is still passed explicitly: the PRD is German-first (~95%), and the
+# model's auto mode mis-times Chinese and Japanese.
+CANARY_DEFAULT_LANGUAGE = "de"
+
+# Used when the model id carries no ":QUANT" suffix.
+CANARY_DEFAULT_QUANT = "Q4_K_M"
+
 KNOWN_FASTER_WHISPER_MODELS = {
     "tiny",
     "tiny.en",
@@ -71,9 +83,20 @@ LANGUAGE_NAME_ALIASES = {
 
 
 class WhisperTranscriber:
-    def __init__(self, model_name: str = "large-v3", device: str = "auto", chunk_length_minutes: float = 5.0):
+    # Class-level default so instances built via __new__ in tests still resolve
+    # a language instead of raising.
+    language: Optional[str] = None
+
+    def __init__(
+        self,
+        model_name: str = "large-v3",
+        device: str = "auto",
+        chunk_length_minutes: float = 5.0,
+        language: Optional[str] = None,
+    ):
         self.model_name = model_name
         self.device = device
+        self.language = language
         self.chunker = AudioChunker(chunk_length_seconds=chunk_length_minutes * 60)
         self._model = None
         self._backend = None
@@ -209,6 +232,7 @@ class WhisperTranscriber:
                 generation_config = refreshed_generation_config
 
         if generation_config is None:
+            self._transformers_generate_kwargs = {}
             return
 
         forced_decoder_ids = getattr(generation_config, "forced_decoder_ids", None)
@@ -299,23 +323,52 @@ class WhisperTranscriber:
 
     def _is_canary_model(self) -> bool:
         normalized_name = self.model_name.lower()
-        return "canary" in normalized_name or normalized_name.endswith(".gguf") and "canary" in normalized_name
+        return any(marker in normalized_name for marker in TRANSCRIBE_CLI_MODEL_MARKERS)
+
+    def _split_canary_model_spec(self) -> Tuple[str, Optional[str]]:
+        """Splits "repo/name:QUANT" into the repository id and the GGUF quant."""
+        if ":" not in self.model_name:
+            return self.model_name, None
+
+        repo_id, _, quant = self.model_name.rpartition(":")
+        if not repo_id or not quant:
+            return self.model_name, None
+
+        return repo_id, quant
+
+    def _resolve_canary_gguf_filename(self, repo_id: str, quant: Optional[str]) -> str:
+        from huggingface_hub import list_repo_files
+
+        gguf_files = sorted(name for name in list_repo_files(repo_id) if name.endswith(".gguf"))
+        if not gguf_files:
+            raise RuntimeError(f"No .gguf file in repository '{repo_id}'")
+
+        wanted_quant = quant or CANARY_DEFAULT_QUANT
+        for name in gguf_files:
+            # Compare the whole quant tag, so "Q4" never picks up "Q4_0".
+            if name[: -len(".gguf")].lower().endswith(f"-{wanted_quant.lower()}"):
+                return name
+
+        available = ", ".join(gguf_files)
+        raise RuntimeError(
+            f"Quant '{wanted_quant}' not available in '{repo_id}'. Available: {available}"
+        )
 
     def _resolve_canary_model_path(self) -> str:
-        from pathlib import Path
-
         candidate = Path(self.model_name)
         if candidate.exists():
             return str(candidate)
 
         # Support Hugging Face repo ids like "handy-computer/canary-180m-flash-gguf"
+        # and the quant suffix form "handy-computer/canary-1b-flash-gguf:Q5_K_M".
         if "/" in self.model_name and not self.model_name.startswith("http"):
+            repo_id, quant = self._split_canary_model_spec()
             try:
                 from huggingface_hub import hf_hub_download
 
                 return hf_hub_download(
-                    repo_id=self.model_name,
-                    filename="canary-180m-flash-Q4_K_M.gguf",
+                    repo_id=repo_id,
+                    filename=self._resolve_canary_gguf_filename(repo_id, quant),
                 )
             except Exception as exc:
                 raise RuntimeError(f"Could not download Canary model from '{self.model_name}': {exc}") from exc
@@ -388,7 +441,7 @@ class WhisperTranscriber:
     def _release_backend_memory(self, device: Optional[str] = None) -> None:
         gc.collect()
 
-        active_device = device or self._active_device
+        active_device = device or getattr(self, "_active_device", None)
         if active_device != "mps":
             return
 
@@ -519,34 +572,48 @@ class WhisperTranscriber:
 
         return detection_result, detected_language
 
+    def _canary_language(self) -> str:
+        return self.language or CANARY_DEFAULT_LANGUAGE
+
     def _run_canary_transcription(self, chunk_path: str) -> Tuple[str, str]:
+        # Canary has no language detection (see the model card's `lang_detect:
+        # false`), so the language must be passed in. Without it the model
+        # translates German audio into broken English.
+        language = self._canary_language()
         model_path = self._model
         transcribe_binary = os.environ.get("TRANSCRIBE_CLI", "transcribe-cli")
+        # stdout carries the diagnostics and one "text:" line for humans; `-o`
+        # writes exactly the transcript, which is what the daemon needs.
+        output_path = Path(chunk_path).with_suffix(".txt")
         cmd = [transcribe_binary]
         # Prefer CPU on non-macOS platforms (e.g. Raspberry Pi Linux) where
         # Metal/CUDA backends are unavailable.
         if platform.system().lower() != "darwin":
             cmd += ["--backend", "cpu"]
-        cmd += ["-m", str(model_path), str(chunk_path)]
+        cmd += ["-l", language, "-m", str(model_path), "-o", str(output_path), str(chunk_path)]
         try:
             result = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+            if result.returncode != 0:
+                raise RuntimeError(f"transcribe-cli failed: {result.stderr.strip() or result.stdout.strip()}")
+            if not output_path.exists():
+                raise RuntimeError(f"transcribe-cli wrote no transcript to {output_path}")
+            return output_path.read_text(encoding="utf-8").strip(), language
         except FileNotFoundError as exc:
             raise RuntimeError(
                 "transcribe-cli not found. Install transcribe.cpp: https://github.com/handy-computer/transcribe.cpp"
             ) from exc
-        if result.returncode != 0:
-            raise RuntimeError(f"transcribe-cli failed: {result.stderr.strip() or result.stdout.strip()}")
-        text = (result.stdout or "").strip()
-        return text, self._default_language()
+        finally:
+            output_path.unlink(missing_ok=True)
 
     def _split_audio(self, audio_path: str, output_dir: str):
         if self._backend == "canary":
-            if self.chunker.chunk_length > 40.0:
-                overlap_seconds = min(self.chunker.overlap, 2.0)
+            chunk_length = getattr(self.chunker, "chunk_length", 0.0)
+            if chunk_length > 40.0:
+                overlap_seconds = min(getattr(self.chunker, "overlap", 0.0), 2.0)
                 chunk_length_seconds = 38.0
                 logger.info(
                     "Canary backend limits effective chunk size to 40s; overriding configured %.1fs",
-                    self.chunker.chunk_length,
+                    chunk_length,
                 )
                 canary_chunker = AudioChunker(
                     chunk_length_seconds=chunk_length_seconds,
@@ -555,16 +622,18 @@ class WhisperTranscriber:
                 return canary_chunker.split(audio_path, output_dir)
             return self.chunker.split(audio_path, output_dir)
 
-        if self._backend != "transformers" or self.chunker.chunk_length <= TRANSFORMERS_MAX_CHUNK_SECONDS:
+        chunk_length = getattr(self.chunker, "chunk_length", 0.0)
+        overlap = getattr(self.chunker, "overlap", 0.0)
+        if self._backend != "transformers" or chunk_length <= TRANSFORMERS_MAX_CHUNK_SECONDS:
             return self.chunker.split(audio_path, output_dir)
 
-        overlap_seconds = min(self.chunker.overlap, max(0.0, TRANSFORMERS_MAX_CHUNK_SECONDS - 1.0))
+        overlap_seconds = min(overlap, max(0.0, TRANSFORMERS_MAX_CHUNK_SECONDS - 1.0))
         chunk_length_seconds = max(1.0, TRANSFORMERS_MAX_CHUNK_SECONDS - overlap_seconds)
 
         logger.info(
             "Transformers Whisper backend limits effective chunk size to %.1fs; overriding configured %.1fs with %.1fs chunks and %.1fs overlap",
             TRANSFORMERS_MAX_CHUNK_SECONDS,
-            self.chunker.chunk_length,
+            chunk_length,
             chunk_length_seconds,
             overlap_seconds,
         )
@@ -595,6 +664,8 @@ class WhisperTranscriber:
             return "de"
         if "english" in model_name:
             return "en"
+        if self.language:
+            return self.language
         return "unknown"
 
     def _merge_chunk_text(self, accumulated_text: str, chunk_text: str) -> str:

@@ -11,9 +11,10 @@ if __package__ in (None, ""):
 from src.config import Config
 from src.transcription import WhisperTranscriber
 from src.summarization import Summarizer
+from src.normalization import TranscriptNormalizer
 from src.routing import Router
 from src.audio.processor import AudioProcessor
-from src.retry import RetryableTranscriber, RetryableSummarizer
+from src.retry import RetryableTranscriber, RetryableSummarizer, RetryableNormalizer
 from src.integrations.whatsapp_bridge import WhatsAppBridge
 
 logging.basicConfig(
@@ -24,6 +25,30 @@ logging.basicConfig(
     ],
 )
 logger = logging.getLogger("main")
+
+
+def build_normalizer(config: Config) -> TranscriptNormalizer:
+    """Builds the S1-mini cleanup pass.
+
+    S1-mini needs the raw Ollama generate API, because its prompt has to end
+    with an empty think block. An OpenAI-compatible endpoint always applies a
+    chat template, so it cannot drive this model.
+    """
+    provider = config.api.get("provider", "openai-compatible")
+    if provider != "ollama":
+        raise RuntimeError(
+            f"Transcription normalization needs api.provider 'ollama', got '{provider}'. "
+            "Set features.normalize_transcription to false to skip it."
+        )
+    return TranscriptNormalizer(
+        api_base=config.api.get("base_url", "http://localhost:11434/v1"),
+        model=config.models.get(
+            "normalization", "hf.co/superwhisper/s1-mini-GGUF:Q4_K_M"
+        ),
+        system_prompt=config.get_prompt("transcription_postprocess"),
+        control=config.get_prompt("normalization_control"),
+        keep_alive=config.api.get("keep_alive"),
+    )
 
 
 def build_router(config: Config) -> Router:
@@ -43,11 +68,16 @@ class DaemonApp:
         self.config = config
         config.ensure_paths()
         
-        self.audio_proc = AudioProcessor(config.paths.get("temp_dir", "./temp"))
+        self.audio_proc = AudioProcessor(
+            config.paths.get("temp_dir", "./temp"),
+            deep_filter_binary=config.deep_filter_binary,
+            remove_background_noise=config.remove_background_noise,
+        )
         self.transcriber = RetryableTranscriber(
             WhisperTranscriber(
                 model_name=config.models.get("transcription", "large-v3"),
                 chunk_length_minutes=config.behavior.get("chunk_length_minutes", 5.0),
+                language=config.language,
             ),
             max_attempts=config.behavior.get("retry_attempts", 3),
         )
@@ -62,17 +92,14 @@ class DaemonApp:
             ),
             max_attempts=config.behavior.get("retry_attempts", 3),
         )
-        self.normalizer = RetryableSummarizer(
-            Summarizer(
-                api_base=config.api.get("base_url", "http://localhost:11434/v1"),
-                api_key=config.api.get("api_key", ""),
-                model=config.models.get("normalization", config.models.get("postprocessing", "hf.co/superwhisper/s1-mini-GGUF:Q4_K_M")),
-                prompt="",
-                provider=config.api.get("provider", "openai-compatible"),
-                keep_alive=config.api.get("keep_alive"),
-            ),
-            max_attempts=config.behavior.get("retry_attempts", 3),
-        )
+        self.normalizer = None
+        if config.normalize_transcription:
+            self.normalizer = RetryableNormalizer(
+                build_normalizer(config),
+                max_attempts=config.behavior.get("retry_attempts", 3),
+            )
+        else:
+            logger.info("Transcription normalization disabled by config; sending the raw transcript")
         logger.info(f"PROMPT: {config.get_prompt('summarization')}")
         self.router = build_router(config)
         
@@ -80,45 +107,20 @@ class DaemonApp:
         self._shutdown = False
         self._pending_jobs = 0
     
-    def _build_response(self, transcription: str, summary: str, voice_desc: str = None) -> str:
-        parts = ["Zusammenfassung:", summary]
-        
-        if voice_desc:
-            parts += ["", "---", "Stimmungsanalyse:", voice_desc]
-        
-        parts += ["", "---", "","Transkription:", transcription]
-        parts += ["", "---", "","Lokal DSGVO konform auf meinem MacBook transkribiert und zusammengesetzt ;)"]
-        
-        return "\n".join(parts)
+    def _build_response(self, transcription: str, *args, **kwargs) -> str:
+        return "\n".join(
+            [
+                "*Transkription:*",
+                transcription,
+            ]
+        )
     
-    def _resolve_normalizer(self):
-        for attr in ("normalizer", "postprocessor", "post_processor", "text_normalizer", "normaliser"):
-            obj = getattr(self, attr, None)
-            if obj is None:
-                continue
-            for method_name in ("normalize", "normalize_transcription", "postprocess", "post_process", "clean", "process", "run"):
-                if callable(getattr(obj, method_name, None)):
-                    return obj, method_name
-        return None, None
-
     def _normalize_transcription(self, transcription: str) -> str:
-        obj, method_name = self._resolve_normalizer()
-        if obj is None:
+        if self.normalizer is None:
             return transcription
-        try:
-            result = getattr(obj, method_name)(transcription)
-        except TypeError:
-            try:
-                result = getattr(obj, method_name)(transcription, "de")
-            except Exception:
-                result = transcription
-        except Exception:
-            result = transcription
-        if result is None:
-            return transcription
-        return result
+        return self.normalizer.normalize(transcription)
 
-    def _on_voice_message(self, audio_path: str, chat_id: str, sender: str = None):
+    def _on_voice_message(self, audio_path: str, chat_id: str, sender: str = None, message_id: str = None):
         """Callback for incoming voice messages from WhatsApp."""
         sender = sender or chat_id
         self._pending_jobs += 1
@@ -126,8 +128,9 @@ class DaemonApp:
         try:
             logger.info(f"[{self._pending_jobs}] Processing voice from {sender} in chat {chat_id}")
             
-            # 1. Convert audio
+            # 1. Convert audio and remove background noise
             wav_path = self.audio_proc.convert_to_wav(audio_path)
+            wav_path = self.audio_proc.remove_background_noise(wav_path)
             
             # 2. Check duration
             duration = self.audio_proc.get_duration(wav_path)
@@ -140,7 +143,7 @@ class DaemonApp:
                 return
             
             # 3. Transcribe
-            transcription, language = self.transcriber.transcribe(
+            transcription, _ = self.transcriber.transcribe(
                 wav_path, 
                 max_audio_length_minutes=max_minutes,
             )
@@ -151,26 +154,18 @@ class DaemonApp:
                 self.audio_proc.cleanup(wav_path)
                 return
 
-            # 3b. Normalize transcription (S1-mini) directly after transcription
+            # 3b. Normalize the transcript (S1 cleanup) before responding
             transcription = self._normalize_transcription(transcription)
 
-            # 4. Summarize
-            summary = self.summarizer.summarize(transcription, language)
-            
-            # 5. Optional: voice description
-            voice_desc = None
-            if self.config.features.get("describe_voice", False):
-                voice_desc = self.summarizer.describe_voice(
-                    transcription, language,
-                    self.config.get_prompt("voice_description")
-                )
-            
-            # 6. Build response
-            response = self._build_response(transcription, summary, voice_desc)
-            
-            # 7. Route and send
+            # 4. Build response
+            response = self._build_response(transcription)
+
+            # 5. Route and send (as a reply to the original voice message)
             destination = self.router.resolve_destination(sender, source_chat=chat_id)
-            self._send_reply(destination, response)
+            try:
+                self._send_reply(destination, response, message_id=message_id)
+            except TypeError:
+                self._send_reply(destination, response)
             
             # 8. Cleanup
             self.audio_proc.cleanup(wav_path)
@@ -189,12 +184,16 @@ class DaemonApp:
         finally:
             self._pending_jobs -= 1
     
-    def _send_reply(self, destination: str, message: str):
+    def _send_reply(self, destination: str, message: str, message_id: str = None, reply_to: str = None):
         """Send reply via WhatsApp bridge."""
         if self.bridge and self.bridge.is_ready():
             if "@" not in destination:
                 destination = f"{destination}@c.us"
-            success = self.bridge.send_message(destination, message)
+            reply_target = reply_to or message_id
+            try:
+                success = self.bridge.send_message(destination, message, reply_to=reply_target)
+            except TypeError:
+                success = self.bridge.send_message(destination, message)
             if not success:
                 logger.error(f"Failed to send message to {destination}")
         else:
@@ -241,14 +240,17 @@ class DaemonApp:
             return 1
         
         logger.info("Waiting for WhatsApp authentication...")
-        if not self.bridge.wait_for_ready(timeout=120):
-            logger.error("Timeout waiting for WhatsApp ready state")
-            self.bridge.stop()
-            return 1
+        # A QR code has to be scanned by a human, so this wait cannot time
+        # out. The bridge prints a fresh code every few seconds; the signal
+        # handler ends the process.
+        self.bridge.wait_for_ready(timeout=None)
         
         logger.info("Daemon running. Press Ctrl+C to stop.")
         
         while not self._shutdown:
+            if not self.bridge.is_alive():
+                logger.error("WhatsApp bridge exited; restarting the daemon")
+                return 1
             time.sleep(1)
         
         return 0
@@ -257,11 +259,16 @@ def process_single(config: Config, audio_path: str, sender: str):
     """Process a single audio file (CLI demo mode)."""
     config.ensure_paths()
     
-    audio_proc = AudioProcessor(config.paths.get("temp_dir", "./temp"))
+    audio_proc = AudioProcessor(
+        config.paths.get("temp_dir", "./temp"),
+        deep_filter_binary=config.deep_filter_binary,
+        remove_background_noise=config.remove_background_noise,
+    )
     transcriber = RetryableTranscriber(
         WhisperTranscriber(
             model_name=config.models.get("transcription", "large-v3"),
             chunk_length_minutes=config.behavior.get("chunk_length_minutes", 5.0),
+            language=config.language,
         ),
         max_attempts=config.behavior.get("retry_attempts", 3),
     )
@@ -276,21 +283,17 @@ def process_single(config: Config, audio_path: str, sender: str):
         ),
         max_attempts=config.behavior.get("retry_attempts", 3),
     )
-    normalizer = RetryableSummarizer(
-        Summarizer(
-            api_base=config.api.get("base_url", "http://localhost:11434/v1"),
-            api_key=config.api.get("api_key", ""),
-            model=config.models.get("normalization", config.models.get("postprocessing", "hf.co/superwhisper/s1-mini-GGUF:Q4_K_M")),
-            prompt="",
-            provider=config.api.get("provider", "openai-compatible"),
-            keep_alive=config.api.get("keep_alive"),
-        ),
-        max_attempts=config.behavior.get("retry_attempts", 3),
-    )
+    normalizer = None
+    if config.normalize_transcription:
+        normalizer = RetryableNormalizer(
+            build_normalizer(config),
+            max_attempts=config.behavior.get("retry_attempts", 3),
+        )
     router = build_router(config)
     
     try:
         wav_path = audio_proc.convert_to_wav(audio_path)
+        wav_path = audio_proc.remove_background_noise(wav_path)
         duration = audio_proc.get_duration(wav_path)
         
         max_minutes = config.behavior.get("max_audio_length_minutes", 10)
@@ -305,24 +308,10 @@ def process_single(config: Config, audio_path: str, sender: str):
             print("Keine Sprache erkannt.")
             return
 
-        transcription = normalizer.normalize(transcription) if hasattr(normalizer, "normalize") else transcription
-        if not transcription:
-            transcription = transcription or ""
+        if normalizer is not None:
+            transcription = normalizer.normalize(transcription)
 
-        summary = summarizer.summarize(transcription, language)
-        
-        voice_desc = None
-        if config.features.get("describe_voice", False):
-            voice_desc = summarizer.describe_voice(
-                transcription, language,
-                config.get_prompt("voice_description")
-            )
-        
-        parts = ["Zusammenfassung:", summary]
-        if voice_desc:
-            parts += ["", "---","", "Stimmungsanalyse:", voice_desc]
-        parts += ["", "---", "Transkription:", transcription]
-        parts += ["", "---", "","Lokal DSGVO konform auf meinem MacBook transkribiert und zusammengesetzt ;)"]
+        parts = ["*Transkription:*", transcription]
         
         destination = router.resolve_destination(sender)
         

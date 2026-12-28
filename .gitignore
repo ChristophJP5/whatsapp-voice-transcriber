@@ -20,6 +20,9 @@ logs/
 .wa-session/
 *.log
 
+# DeepFilterNet release binary from ./run_install_deep_filter.sh
+bin/deep-filter
+
 # Models (large files)
 models/
 *.bin
@@ -39,3 +42,6 @@ Thumbs.db
 .vscode/
 .idea/
 *.swp
+
+# SpannerCG local index (spannercg.json is committed)
+.spannercg/

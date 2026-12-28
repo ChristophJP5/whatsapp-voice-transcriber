@@ -2,19 +2,22 @@ phone_number: "+49123456789"
 send_to_self: true
 
 models:
-  transcription: "handy-computer/canary-180m-flash-gguf"  # Canary 180M Flash (transcribe.cpp), GGUF
-  summarization: "hf.co/LiquidAI/LFM3-1.7B-GGUF:Q4_K_M"  # LFM3 1.7B (llama.cpp/Ollama)
-  normalization: "hf.co/superwhisper/s1-mini-GGUF:Q4_K_M"  # S1-mini text normalizer (post-transcription)
+  transcription: "handy-computer/cohere-transcribe-2.0-nano-gguf:Q8_0"  # Cohere Transcribe 2 Nano (transcribe.cpp), GGUF
+  summarization: "gemma3:4b"  # Gemma 3 4B; use hf.co/LiquidAI/LFM3-1.7B-GGUF:Q5_K_M on a 3.8 GB Pi
+  normalization: "hf.co/superwhisper/s1-mini-GGUF:Q4_K_M"  # S1-mini normalizer; needs api.provider "ollama"
+  language: "de"  # Required for Canary: it has no language detection. Whisper models detect on their own.
 
 api:
-  provider: "openai-compatible"  # Use "ollama" for the native Ollama API with keep_alive control
+  provider: "ollama"  # "ollama" is required for the S1-mini cleanup pass; "openai-compatible" works with llama-server and normalize_transcription: false
   base_url: "http://localhost:11434/v1"
   api_key: ""
-  model: "llama3"
-  keep_alive: null  # e.g. "0s" to unload the Ollama summarizer model right after each response
+  model: "gemma3:4b"  # Overrides models.summarization when set
+  keep_alive: null  # Ollama-only: e.g. "0s" to unload the summarizer right after each response
 
 features:
   describe_voice: false
+  normalize_transcription: true  # Clean the transcript before summarizing. Disable to save one LLM call per message.
+  remove_background_noise: true  # DeepFilterNet3 before transcription. Disable to skip the extra pass.
 
 routing:
   whitelist: []      # e.g. ["+49176...", "+49177..."]
@@ -29,3 +32,5 @@ behavior:
 paths:
   temp_dir: "./temp"
   log_dir: "./logs"
+  # Optional. Empty means ./bin/deep-filter, then PATH. Install with ./run_install_deep_filter.sh
+  deep_filter_binary: ""

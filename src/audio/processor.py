@@ -1,28 +1,45 @@
 import logging
 import os
-import tempfile
 import subprocess
 from pathlib import Path
-from typing import Tuple
+from typing import Optional
+
+from src.audio.denoiser import BackgroundNoiseRemover
 
 logger = logging.getLogger(__name__)
 
 class AudioProcessor:
-    def __init__(self, temp_dir: str = "./temp"):
+    def __init__(
+        self,
+        temp_dir: str = "./temp",
+        deep_filter_binary: Optional[str] = None,
+        remove_background_noise: bool = True,
+    ):
+        assert temp_dir, "Temp directory must be set"
+
         self.temp_dir = Path(temp_dir)
         self.temp_dir.mkdir(parents=True, exist_ok=True)
+
+        self._noise_remover = None
+        if remove_background_noise:
+            self._noise_remover = BackgroundNoiseRemover(
+                output_dir=str(self.temp_dir / "denoised"),
+                binary=deep_filter_binary,
+            )
+        else:
+            logger.info("Background noise removal disabled by config")
     
     def convert_to_wav(self, input_path: str) -> str:
-        input_path = Path(input_path)
-        if not input_path.exists():
-            raise FileNotFoundError(f"Audio not found: {input_path}")
+        source_path = Path(input_path)
+        if not source_path.exists():
+            raise FileNotFoundError(f"Audio not found: {source_path}")
         
-        out_path = self.temp_dir / f"{input_path.stem}.wav"
+        out_path = self.temp_dir / f"{source_path.stem}.wav"
         
         # Use ffmpeg to convert to 16kHz mono wav (Whisper optimal)
         cmd = [
             "ffmpeg",
-            "-i", str(input_path),
+            "-i", str(source_path),
             "-ar", "16000",
             "-ac", "1",
             "-c:a", "pcm_s16le",
@@ -38,6 +55,42 @@ class AudioProcessor:
             return str(out_path)
         except FileNotFoundError:
             raise RuntimeError("ffmpeg not found. Install via: brew install ffmpeg")
+
+    def remove_background_noise(self, wav_path: str) -> str:
+        """Removes noise in place and returns the path to transcribe.
+
+        The denoised file replaces the converted one so chunking, transcription
+        and cleanup all keep working on a single path.
+        """
+        assert wav_path, "WAV path must be set"
+        if self._noise_remover is None or not self._noise_remover.available:
+            return wav_path
+
+        denoised_path = self._noise_remover.remove(wav_path)
+        if denoised_path == wav_path:
+            return wav_path
+
+        if Path(denoised_path).stat().st_size == 0:
+            logger.warning("Denoised audio is empty; transcribing the raw audio")
+            self._remove_quietly(denoised_path)
+            return wav_path
+
+        os.replace(denoised_path, wav_path)
+        self._remove_empty_dir(Path(denoised_path).parent)
+        return wav_path
+
+    def _remove_quietly(self, path: str) -> None:
+        try:
+            Path(path).unlink(missing_ok=True)
+        except OSError as exc:
+            logger.debug(f"Could not remove {path}: {exc}")
+
+    def _remove_empty_dir(self, path: Path) -> None:
+        try:
+            path.rmdir()
+        except OSError:
+            # Not empty or already gone; the temp dir is cleaned elsewhere.
+            return
     
     def get_duration(self, audio_path: str) -> float:
         cmd = [

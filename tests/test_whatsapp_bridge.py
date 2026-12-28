@@ -120,4 +120,4 @@ def test_audio_downloaded_prefers_chat_id_for_reply_target(tmp_path):
         }
     )
 
-    assert received == [('/tmp/audio.ogg', '120363025000000000@g.us', '+491111')]
+    assert received == [('/tmp/audio.ogg', '120363025000000000@g.us', '+491111', 'abc123')]

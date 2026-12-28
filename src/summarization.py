@@ -1,10 +1,48 @@
+import json
 import logging
+import re
 from typing import Optional
 
 import openai
 import requests
 
 logger = logging.getLogger(__name__)
+
+JSON_REPLY_KEYS = ("zusammenfassung", "summary", "kernaussage", "text")
+CODE_FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$")
+
+
+def _format_user_text(text: str, language: str) -> str:
+    """Wraps the transcript for prompts that expect a language line and text tags."""
+    assert text is not None, "text must not be None"
+    assert language, "language must not be empty"
+    return f"Sprache: {language}\n<text>{text.strip()}</text>"
+
+
+def _unwrap_reply(reply: str) -> str:
+    """Returns the summary text from a JSON reply, or the reply unchanged.
+
+    Small models follow the "answer with JSON" instruction to the letter, but
+    some wrap it in a code fence and some add prose around it. When parsing
+    fails, the raw reply is the best we have.
+    """
+    assert reply is not None, "reply must not be None"
+    text = CODE_FENCE_RE.sub("", reply.strip()).strip()
+    start = text.find("{")
+    end = text.rfind("}")
+    if start == -1 or end <= start:
+        return text
+    try:
+        data = json.loads(text[start : end + 1])
+    except json.JSONDecodeError:
+        return text
+    if not isinstance(data, dict):
+        return text
+    for key in JSON_REPLY_KEYS:
+        value = data.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip().strip('"')
+    return text
 
 class Summarizer:
     def __init__(
@@ -40,6 +78,9 @@ class Summarizer:
                 "model": self.model,
                 "messages": messages,
                 "stream": False,
+                # Thinking models put their answer into `thinking` and leave
+                # `content` empty when it is enabled; we only read `content`.
+                "think": False,
             }
             if self.keep_alive is not None:
                 payload["keep_alive"] = self.keep_alive
@@ -74,11 +115,14 @@ class Summarizer:
             kwargs["repeat_penalty"] = repeat_penalty
 
         response = self.client.chat.completions.create(**kwargs)
-        return response.choices[0].message.content.strip()
+        content = (response.choices[0].message.content or "").strip()
+        if not content:
+            raise RuntimeError("LLM returned an empty response")
+        return content
     
     def summarize(self, transcription: str, language: str = "de") -> str:
         system_msg = self.prompt or "Fasse den folgenden Text prägnant zusammen."
-        user_msg = f"{transcription}"
+        user_msg = _format_user_text(transcription, language)
         
         logger.info(f"Summarizing via {self.model} ({language})")
         
@@ -88,10 +132,9 @@ class Summarizer:
                     {"role": "system", "content": system_msg},
                     {"role": "user", "content": user_msg},
                 ],
-                temperature=0.1,
-                top_k=50,
-                repeat_penalty=1.1,
+                temperature=0.0,
             )
+            summary = _unwrap_reply(summary)
             logger.info("Summarization done")
             return summary
         except Exception as e:
@@ -115,47 +158,3 @@ class Summarizer:
             logger.error(f"Voice description failed: {e}")
             return None
 
-    def normalize(self, transcription: str, styling: str = "semi-formal", structure: str = "prose", context: str = "general") -> Optional[str]:
-        system_msg = (
-            "You are a text normalizer for speech-to-text transcripts. The input begins with a control line "
-            "specifying the styling, structure, and context settings; clean the transcript to match those "
-            "settings and output only the cleaned text."
-        )
-        user_msg = f"[Styling: {styling}] [Structure: {structure}] [Context: {context}]\n{transcription}"
-
-        try:
-            return self._create_chat_completion(
-                [
-                    {"role": "system", "content": system_msg},
-                    {"role": "user", "content": user_msg},
-                ],
-                temperature=0.0,
-            )
-        except Exception as e:
-            logger.error(f"Transcription normalization failed: {e}")
-            return transcription
-
-    # Backwards/alternative names
-    def normalize_transcription(self, transcription: str, *args, **kwargs):
-        return self.normalize(transcription, *args, **kwargs)
-
-    def postprocess(self, transcription: str, *args, **kwargs):
-        return self.normalize(transcription, *args, **kwargs)
-
-    def post_process(self, transcription: str, *args, **kwargs):
-        return self.normalize(transcription, *args, **kwargs)
-
-
-class TextNormalizer(Summarizer):
-    """S1-mini backed text normalizer (subclass of Summarizer)."""
-
-    def normalize(self, transcription: str, styling: str = "semi-formal", structure: str = "prose", context: str = "general") -> Optional[str]:
-        return super().normalize(transcription, styling=styling, structure=structure, context=context)
-
-
-# Aliases for compatibility with various naming conventions
-Normalizer = TextNormalizer
-PostProcessor = TextNormalizer
-PostProcesser = TextNormalizer
-TranscriptionNormalizer = TextNormalizer
-S1Normalizer = TextNormalizer

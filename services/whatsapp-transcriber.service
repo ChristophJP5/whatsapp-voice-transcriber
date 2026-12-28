@@ -1,18 +1,23 @@
 [Unit]
-Description=WhatsApp Voice Message Transcription & Summary Daemon
-After=network.target
+Description=WhatsApp voice message transcription daemon
+After=network-online.target llama-server.service
+Wants=network-online.target llama-server.service
 
 [Service]
 Type=simple
-User=%I
-WorkingDirectory=/home/%I/projects/whatsapp-voice-transcriber
-Environment="PATH=/usr/local/bin:/usr/bin:/bin"
+WorkingDirectory=%h/projects/whatsapp-voice-transcriber
+Environment="PYTHONPATH=%h/projects/whatsapp-voice-transcriber"
 Environment="PYTHONUNBUFFERED=1"
-ExecStart=/usr/bin/python3 /home/%I/projects/whatsapp-voice-transcriber/src/main.py --daemon --config /home/%I/projects/whatsapp-voice-transcriber/config.yaml
+Environment="WA_HEADLESS=true"
+# puppeteer downloads an x86-64 Chrome; on arm64 hosts point this at the
+# distro Chromium instead.
+Environment="PUPPETEER_EXECUTABLE_PATH=/usr/bin/chromium"
+ExecStart=%h/projects/whatsapp-voice-transcriber/venv/bin/python -m src.main --daemon --config config.yaml
 Restart=on-failure
-RestartSec=10
+RestartSec=15
+TimeoutStopSec=30
 StandardOutput=journal
 StandardError=journal
 
 [Install]
-WantedBy=multi-user.target
+WantedBy=default.target

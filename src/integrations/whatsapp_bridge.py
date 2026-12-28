@@ -168,9 +168,12 @@ class WhatsAppBridge:
             logger.info(f"Audio downloaded: {filepath} from {sender} in chat {chat_id}")
             if self.on_voice_message:
                 try:
-                    self.on_voice_message(filepath, chat_id, sender)
+                    self.on_voice_message(filepath, chat_id, sender, msg_id)
                 except TypeError:
-                    self.on_voice_message(filepath, chat_id)
+                    try:
+                        self.on_voice_message(filepath, chat_id, sender)
+                    except TypeError:
+                        self.on_voice_message(filepath, chat_id)
         
         elif event == "sent":
             if data.get("success"):
@@ -187,14 +190,19 @@ class WhatsAppBridge:
         elif event == "startup":
             logger.info(f"Bridge startup: {data}")
     
-    def send_message(self, to: str, text: str) -> bool:
-        """Send a text message."""
+    def send_message(self, to: str, text: str, reply_to: str = None, message_id: str = None, **kwargs) -> bool:
+        """Send a text message, optionally as a reply to an original message."""
+        reply_target = reply_to if reply_to is not None else message_id
+        if reply_target is None:
+            reply_target = kwargs.get("replyTo") or kwargs.get("quoted_message_id")
         with self._lock:
             if not self._process or self._process.poll() is not None:
                 logger.error("Bridge process not running")
                 return False
             
             cmd = {"action": "send", "to": to, "text": text}
+            if reply_target is not None:
+                cmd["replyTo"] = reply_target
             try:
                 line = json.dumps(cmd) + "\n"
                 self._process.stdin.write(line)
@@ -204,12 +212,16 @@ class WhatsAppBridge:
                 logger.error(f"Failed to send command: {e}")
                 return False
     
-    def wait_for_ready(self, timeout: float = 60.0) -> bool:
-        """Wait for WhatsApp to be ready (after QR scan)."""
+    def wait_for_ready(self, timeout: Optional[float] = 60.0) -> bool:
+        """Wait for WhatsApp to be ready (after QR scan); None waits forever."""
         return self._ready.wait(timeout)
     
     def is_ready(self) -> bool:
         return self._ready.is_set()
+
+    def is_alive(self) -> bool:
+        """True while the Node bridge process still runs."""
+        return self._process is not None and self._process.poll() is None
     
     def stop(self):
         """Gracefully stop the bridge."""

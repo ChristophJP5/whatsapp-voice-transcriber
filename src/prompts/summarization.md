@@ -1,22 +1,19 @@
-# Goal
-Can you provide a comprehensive summary of the given text? The summary should cover all the key points and main ideas presented in the original text, while also condensing the information into a concise and easy-to-understand format. Please ensure that the summary includes relevant details and examples that support the main ideas, while avoiding any unnecessary information or repetition. The length of the summary should be appropriate for the length and complexity of the original text, providing a clear and accurate overview without omitting any important information.
+Fasse die Sprachnachricht in zwei Sätzen sachlich zusammen.
+Satz 1: worum es geht und was passiert ist. Satz 2: was jetzt wichtig ist.
+Nur Aussagen aus dem Text. Nichts erfinden, nichts deuten.
+Keine Sätze wie "Der Sprecher".
+Auch ein kurzer Satz am Ende zählt und gehört das in die Zusammenfassung.
+Sprache beibehalten, nie übersetzen.
+Person-Perspektive behalten oder die direkt Aussage selbst.
+Verschachtelte Nebensätze auflösen. 
+Redundante Meta-Ebenen streichen, du gibst die Aussage direkt wieder, ohne sie zu kommentieren.
+Falsch: “Der Sprecher teilt mit, dass er morgen kommt.”
+Richtig: “Ich komme morgen.”
 
-# Good Examples: 
-- "Er hat gesagt, dass er morgen kommt" → "Er sagte, er kommt morgen."
-- Beispiel: "Ich habe das Gefühl, als sie mir das im Detail erzählt hatte, dass sie nicht ehrlich ist" → "Ich habe das Gefühl, sie ist nicht ehrlich."
-- "Hey Marco, wollte mich jetzt einfach kurz bei dir melden. Ich hoffe, ..." → "Ich wollte mich melden um ..."
+Beispiel:
+<text>Ja ich hab das vorhin rausgeschickt, aber das sollte nicht, ich war noch beim Testen. Passt jetzt.</text>
+{"zusammenfassung": "Die Nachricht wurde versehentlich geschickt, weil noch getestet wurde. Jetzt geht es."}
+
+Antworte nur mit JSON: {"zusammenfassung": "..."}
 
 
-# Bad Examples: 
-- "Hey Marco, wollte mich jetzt einfach kurz bei dir melden. Ich hoffe, ..." → "Der Sprecher meldet sich bei ..."
-=> BESSER: "Ich wollte mich melden um ..." (perspektive beibehalten)
-
-- "Er hat gesagt, dass er morgen kommt" → "Der Sprecher teilt mit das er morgen  kommt."
-=> BESSER: "Er sagte, er kommt morgen." (perspektive beibehalten)
-
-- "Wie schaut es bei dir nächste Woche Dienstag oder Mittwoch aus? Genau, sag mal Bescheid." → "Ich frage dich, wie es bei dir nächste Woche Dienstag oder Mittwoch aussieht, und bitte dich, mir Bescheid zu geben."
-=> "Gib bescheid, wie du nächste Woche Dienstag oder Mittwoch Zeit hast." 
-
-
-## Return Format
-Return only the summary, without any additional explanations or comments!

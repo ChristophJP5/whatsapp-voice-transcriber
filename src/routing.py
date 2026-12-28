@@ -9,7 +9,7 @@ class Router:
         self.blacklist = set(config.get("blacklist", []))
         self.whitelist_overrides_blacklist = config.get("whitelist_overrides_blacklist", True)
         self.own_number = own_number
-        self.send_to_self = config.get("send_to_self", True)
+        self.send_to_self = config.get("send_to_self", False)
     
     def resolve_destination(self, sender: str, source_chat: Optional[str] = None) -> str:
         source_chat = source_chat or sender

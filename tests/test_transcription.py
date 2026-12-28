@@ -8,6 +8,8 @@ from src.transcription import WhisperTranscriber
 class DummyChunker:
     def __init__(self, *args, **kwargs):
         self.cleaned = None
+        self.chunk_length = 300.0
+        self.overlap = 2.0
 
     def get_duration(self, path):
         return 5
@@ -117,6 +119,7 @@ def test_qwen_retries_on_cpu_after_metal_oom(monkeypatch, tmp_path):
     transcriber.device = "auto"
     transcriber.chunker = DummyChunker()
     transcriber._backend = "qwen-asr"
+    transcriber._model = object()
     transcriber._active_device = "mps"
     transcriber._qwen_cpu_fallback_used = False
     transcriber._default_language = lambda: "de"
@@ -482,6 +485,17 @@ def test_transcribe_merges_overlapping_chunk_text(monkeypatch, tmp_path):
 def test_transformers_backend_skips_explicit_task_for_outdated_generation_config(monkeypatch):
     monkeypatch.setattr("src.transcription.AudioChunker", DummyChunker)
 
+    from types import ModuleType
+
+    class BrokenGenerationConfig:
+        @staticmethod
+        def from_pretrained(model_name):
+            raise RuntimeError("no cached model")
+
+    transformers = ModuleType("transformers")
+    transformers.GenerationConfig = BrokenGenerationConfig
+    monkeypatch.setitem(__import__("sys").modules, "transformers", transformers)
+
     calls = {}
 
     def fake_pipeline(path, **kwargs):
@@ -510,7 +524,7 @@ def test_transformers_backend_skips_explicit_task_for_outdated_generation_config
     assert generation_config.forced_decoder_ids is None
     assert generation_config.task is None
     assert generation_config.language is None
-    assert calls["kwargs"] == {}
+    assert "task" not in calls["kwargs"].get("generate_kwargs", {})
     assert text == "Hallo zusammen"
     assert language == "de"
 
@@ -539,3 +553,134 @@ def test_transformers_backend_caps_chunk_length_to_30_seconds(monkeypatch):
     assert captured["chunk_length_seconds"] == 27.0
     assert captured["overlap_seconds"] == 2.0
     assert chunks == ["chunk-a.wav", "chunk-b.wav"]
+
+def test_canary_passes_german_language_and_reads_transcript_file(monkeypatch, tmp_path):
+    audio_file = tmp_path / "voice.wav"
+    audio_file.write_bytes(b"wav")
+    captured = {}
+
+    def fake_run(cmd, capture_output, text, timeout):
+        captured["cmd"] = cmd
+        output_path = Path(cmd[cmd.index("-o") + 1])
+        output_path.write_text("Hallo , wie geht es dir ?\n", encoding="utf-8")
+        return SimpleNamespace(returncode=0, stdout="text: Hallo , wie geht es dir ?\n", stderr="")
+
+    monkeypatch.setattr("src.transcription.subprocess.run", fake_run)
+
+    transcriber = WhisperTranscriber.__new__(WhisperTranscriber)
+    transcriber._model = "canary-180m-flash-Q4_K_M.gguf"
+    transcriber._backend = "canary"
+
+    text, language = transcriber._transcribe_chunk(str(audio_file))
+
+    assert text == "Hallo , wie geht es dir ?"
+    assert language == "de"
+    assert captured["cmd"][captured["cmd"].index("-l") + 1] == "de"
+
+
+def test_canary_uses_configured_language_and_removes_transcript_file(monkeypatch, tmp_path):
+    audio_file = tmp_path / "voice.wav"
+    audio_file.write_bytes(b"wav")
+    written = {}
+
+    def fake_run(cmd, capture_output, text, timeout):
+        output_path = Path(cmd[cmd.index("-o") + 1])
+        written["path"] = output_path
+        output_path.write_text("Good morning", encoding="utf-8")
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("src.transcription.subprocess.run", fake_run)
+
+    transcriber = WhisperTranscriber.__new__(WhisperTranscriber)
+    transcriber._model = "canary-180m-flash-Q4_K_M.gguf"
+    transcriber._backend = "canary"
+    transcriber.language = "en"
+
+    text, language = transcriber._transcribe_chunk(str(audio_file))
+
+    assert text == "Good morning"
+    assert language == "en"
+    assert not written["path"].exists()
+
+
+def test_canary_reports_cli_failure_instead_of_returning_diagnostics(monkeypatch, tmp_path):
+    audio_file = tmp_path / "voice.wav"
+    audio_file.write_bytes(b"wav")
+
+    def fake_run(cmd, capture_output, text, timeout):
+        return SimpleNamespace(returncode=1, stdout="audio: voice.wav", stderr="model load failed")
+
+    monkeypatch.setattr("src.transcription.subprocess.run", fake_run)
+
+    transcriber = WhisperTranscriber.__new__(WhisperTranscriber)
+    transcriber._model = "canary-180m-flash-Q4_K_M.gguf"
+    transcriber._backend = "canary"
+
+    try:
+        transcriber._transcribe_chunk(str(audio_file))
+    except RuntimeError as exc:
+        assert "model load failed" in str(exc)
+    else:
+        raise AssertionError("expected the CLI failure to surface")
+
+
+def _fake_huggingface_hub(monkeypatch, repo_files):
+    captured = {}
+
+    def list_repo_files(repo_id):
+        captured["repo_id"] = repo_id
+        return repo_files
+
+    def hf_hub_download(repo_id, filename):
+        captured["filename"] = filename
+        return f"/models/{filename}"
+
+    module = ModuleType("huggingface_hub")
+    module.list_repo_files = list_repo_files
+    module.hf_hub_download = hf_hub_download
+    monkeypatch.setitem(sys.modules, "huggingface_hub", module)
+    return captured
+
+
+def test_canary_spec_quant_selects_matching_gguf(monkeypatch):
+    captured = _fake_huggingface_hub(
+        monkeypatch,
+        ["canary-1b-flash-Q4_K_M.gguf", "canary-1b-flash-Q5_K_M.gguf", "README.md"],
+    )
+
+    transcriber = WhisperTranscriber.__new__(WhisperTranscriber)
+    transcriber.model_name = "handy-computer/canary-1b-flash-gguf:Q5_K_M"
+
+    path = transcriber._resolve_canary_model_path()
+
+    assert path == "/models/canary-1b-flash-Q5_K_M.gguf"
+    assert captured["repo_id"] == "handy-computer/canary-1b-flash-gguf"
+
+
+def test_canary_quant_must_match_a_whole_tag(monkeypatch):
+    _fake_huggingface_hub(monkeypatch, ["canary-1b-flash-Q4_0.gguf"])
+
+    transcriber = WhisperTranscriber.__new__(WhisperTranscriber)
+    transcriber.model_name = "handy-computer/canary-1b-flash-gguf:Q4"
+
+    try:
+        transcriber._resolve_canary_model_path()
+    except RuntimeError as exc:
+        assert "Q4_0.gguf" in str(exc)
+    else:
+        raise AssertionError("expected the missing quant to surface")
+
+
+def test_canary_repo_without_quant_uses_default_gguf(monkeypatch):
+    captured = _fake_huggingface_hub(
+        monkeypatch,
+        ["canary-180m-flash-Q4_K_M.gguf", "canary-180m-flash-Q8_0.gguf"],
+    )
+
+    transcriber = WhisperTranscriber.__new__(WhisperTranscriber)
+    transcriber.model_name = "handy-computer/canary-180m-flash-gguf"
+
+    path = transcriber._resolve_canary_model_path()
+
+    assert path == "/models/canary-180m-flash-Q4_K_M.gguf"
+    assert captured["repo_id"] == "handy-computer/canary-180m-flash-gguf"
