@@ -1,3 +1,30 @@
+# Project Overview
+A tool to transcribe WhatApp voice messages to transcriptions.
+Small and fast enough to run it on a Raspberry Pi 4.
+
+## Testing Strategy
+- Use common bestpractices, including but not limited to "Test pyramid", "Negative Testing", "mutation testing" and "fuzzing"
+- Prioritize test meaningful coverage and fast feedback loops. 
+- Test behavior and contracts, not implementation details. 
+- Every bug fix must include a regression test. 
+- Tests must be deterministic, isolated, repeatable, and independent of execution order.
+- Do not optimize exclusively for code coverage percentages.
+- Run relevant tests after every implementation change.
+- Ensure formatting, linting, static analysis, and type checking pass, bewfore running tests.
+
+## Definition of done
+When a Feature is completed, a bug resolved, etc. it is only done if faild tests must be fixed without workarounds or removing tests.
+
+## Security Strategy
+Ensure all implementations and changes, are compliant with relevant MASTG requirements, depending on the context of the changes and task:
+  - MASVS-STORAGE-1 and MASVS-STORAGE-2
+  - MASVS-AUTH-1, MASVS-AUTH-2 and MASVS-AUTH-3
+  - MASVS-NETWORK-1 and MASVS-NETWORK-2
+  - MASVS-PLATFORM-1, MASVS-PLATFORM-2 and MASVS-PLATFORM-3
+  - MASVS-CODE-1, MASVS-CODE-2, MASVS-CODE-3 and MASVS-CODE-4
+  - MASVS-RESILIENCE-1, MASVS-RESILIENCE-2, MASVS-RESILIENCE-3 and MASVS-RESILIENCE-4
+  - MASVS-PRIVACY-1, MASVS-PRIVACY-2, MASVS-PRIVACY-3 and MASVS-PRIVACY-4
+
 ## SpannerCG code graph
 
 This repository is indexed locally with SpannerCG (Spanner Omni). Prefer it over `grep`/`find`/full-file reads when exploring code, tracing call paths, or checking change impact.
