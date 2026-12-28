@@ -126,7 +126,7 @@ class DaemonApp:
         self._pending_jobs += 1
         
         try:
-            logger.info(f"[{self._pending_jobs}] Processing voice from {sender} in chat {chat_id}")
+            logger.info(f"[{self._pending_jobs}] Processing voice message")
             
             # 1. Convert audio and remove background noise
             wav_path = self.audio_proc.convert_to_wav(audio_path)
@@ -172,7 +172,7 @@ class DaemonApp:
             if Path(audio_path).exists() and audio_path != wav_path:
                 self.audio_proc.cleanup(audio_path)
             
-            logger.info(f"[{self._pending_jobs}] Done processing from {sender} in chat {chat_id}")
+            logger.info(f"[{self._pending_jobs}] Done processing voice message")
         
         except Exception as e:
             logger.error(f"[{self._pending_jobs}] Processing failed: {e}", exc_info=True)
@@ -195,7 +195,7 @@ class DaemonApp:
             except TypeError:
                 success = self.bridge.send_message(destination, message)
             if not success:
-                logger.error(f"Failed to send message to {destination}")
+                logger.error("Failed to send message to routed destination")
         else:
             logger.error("Bridge not ready, cannot send reply")
     

@@ -1,3 +1,4 @@
+import logging
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -216,3 +217,49 @@ def test_empty_binary_path_falls_back_to_discovery(tmp_path):
     config_path = tmp_path / "config.yaml"
     config_path.write_text('paths:\n  deep_filter_binary: ""\n', encoding="utf-8")
     assert Config.from_yaml(str(config_path)).deep_filter_binary is None
+
+
+def test_daemon_logs_do_not_expose_phone_numbers(tmp_path, caplog):
+    audio_path = tmp_path / "input.ogg"
+    wav_path = tmp_path / "input.wav"
+    audio_path.write_bytes(b"ogg")
+    wav_path.write_bytes(b"wav")
+
+    app = DaemonApp.__new__(DaemonApp)
+    app.config = SimpleNamespace(
+        behavior={"max_audio_length_minutes": 10},
+        features={"describe_voice": False},
+        phone_number="49123",
+        get_prompt=lambda name: "",
+    )
+    app.audio_proc = DummyAudioProcessor(wav_path)
+    app.transcriber = DummyTranscriber([])
+    app.normalizer = DummyNormalizer([])
+    app.summarizer = DummySummarizer([])
+    app.router = SimpleNamespace(resolve_destination=lambda sender, source_chat=None: source_chat)
+    app._pending_jobs = 0
+    app._send_reply = lambda destination, message: None
+
+    with caplog.at_level(logging.INFO):
+        app._on_voice_message(str(audio_path), "49123@c.us", "49111@c.us")
+
+    assert "49123" not in caplog.text
+    assert "49111" not in caplog.text
+
+
+def test_send_failure_log_does_not_expose_destination(caplog):
+    class FailingBridge:
+        def is_ready(self):
+            return True
+
+        def send_message(self, destination, message, reply_to=None):
+            return False
+
+    app = DaemonApp.__new__(DaemonApp)
+    app.bridge = FailingBridge()
+
+    with caplog.at_level(logging.ERROR):
+        app._send_reply("49123@c.us", "Hallo")
+
+    assert "Failed to send message" in caplog.text
+    assert "49123" not in caplog.text
