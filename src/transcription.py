@@ -21,7 +21,8 @@ REQUIRED_WHISPER_GENERATION_CONFIG_ATTRS = (
 
 # Model families that transcribe-cli runs. The backend tag stays "canary"
 # because the invocation is identical for both; only the GGUF differs.
-TRANSCRIBE_CLI_MODEL_MARKERS = ("canary", "cohere-transcribe")
+COHERE_TRANSCRIBE_MODEL_MARKER = "cohere-transcribe"
+TRANSCRIBE_CLI_MODEL_MARKERS = ("canary", COHERE_TRANSCRIBE_MODEL_MARKER)
 
 # Canary has no language detection. Cohere Transcribe 2 can detect it, but the
 # language is still passed explicitly: the PRD is German-first (~95%), and the
@@ -575,6 +576,10 @@ class WhisperTranscriber:
     def _canary_language(self) -> str:
         return self.language or CANARY_DEFAULT_LANGUAGE
 
+    def _uses_cohere_transcribe_model(self) -> bool:
+        names = (getattr(self, "model_name", ""), getattr(self, "_model", ""))
+        return any(COHERE_TRANSCRIBE_MODEL_MARKER in str(name).lower() for name in names)
+
     def _run_canary_transcription(self, chunk_path: str) -> Tuple[str, str]:
         # Canary has no language detection (see the model card's `lang_detect:
         # false`), so the language must be passed in. Without it the model
@@ -590,6 +595,9 @@ class WhisperTranscriber:
         # Metal/CUDA backends are unavailable.
         if platform.system().lower() != "darwin":
             cmd += ["--backend", "cpu"]
+        # cohere_v2 defaults to verbatim, which keeps fillers and repetitions.
+        if self._uses_cohere_transcribe_model():
+            cmd += ["--style", "clean"]
         cmd += ["-l", language, "-m", str(model_path), "-o", str(output_path), str(chunk_path)]
         try:
             result = subprocess.run(cmd, capture_output=True, text=True, timeout=600)

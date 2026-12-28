@@ -576,6 +576,34 @@ def test_canary_passes_german_language_and_reads_transcript_file(monkeypatch, tm
     assert text == "Hallo , wie geht es dir ?"
     assert language == "de"
     assert captured["cmd"][captured["cmd"].index("-l") + 1] == "de"
+    assert "--style" not in captured["cmd"]
+
+
+def test_cohere_transcribe_uses_clean_transcript_style(monkeypatch, tmp_path):
+    audio_file = tmp_path / "voice.wav"
+    audio_file.write_bytes(b"wav")
+    captured = {}
+
+    def fake_run(cmd, capture_output, text, timeout):
+        captured["cmd"] = cmd
+        output_path = Path(cmd[cmd.index("-o") + 1])
+        output_path.write_text("Hallo wie geht es dir?\n", encoding="utf-8")
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("src.transcription.subprocess.run", fake_run)
+
+    transcriber = WhisperTranscriber.__new__(WhisperTranscriber)
+    transcriber.model_name = "handy-computer/cohere-transcribe-2.0-nano-gguf:Q8_0"
+    transcriber._model = "/models/cohere-transcribe-2.0-nano-Q8_0.gguf"
+    transcriber._backend = "canary"
+
+    text, language = transcriber._transcribe_chunk(str(audio_file))
+
+    assert text == "Hallo wie geht es dir?"
+    assert language == "de"
+    style_index = captured["cmd"].index("--style")
+    assert captured["cmd"][style_index + 1] == "clean"
+    assert captured["cmd"][captured["cmd"].index("-l") + 1] == "de"
 
 
 def test_canary_uses_configured_language_and_removes_transcript_file(monkeypatch, tmp_path):

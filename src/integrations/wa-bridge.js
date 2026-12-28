@@ -14,6 +14,7 @@ const fs = require('fs');
 const path = require('path');
 const mime = require('mime-types');
 const { resolveMessageContext } = require('./message_metadata');
+const { sendMessage, tryMarkChatUnread } = require('./message_actions');
 
 const TEMP_DIR = process.env.WA_TEMP_DIR || './temp';
 const SESSION_DIR = process.env.WA_SESSION_DIR || './.wa-session';
@@ -42,6 +43,15 @@ function formatError(err) {
     } catch (_) {
         return String(err);
     }
+}
+
+function emitUnreadFailure(chatId, unreadError) {
+    if (!unreadError) return;
+    emit('status', {
+        phase: 'mark_unread_failed',
+        chatId,
+        error: formatError(unreadError),
+    });
 }
 
 const client = new Client({
@@ -129,12 +139,12 @@ client.on('message_create', async (msg) => {
         fromMe: msg.fromMe,
     });
 
-    if (!msg.hasMedia) {
-        emit('error', { id: msg.id._serialized, error: 'Message has no media' });
-        return;
-    }
-
     try {
+        if (!msg.hasMedia) {
+            emit('error', { id: msg.id._serialized, error: 'Message has no media' });
+            return;
+        }
+
         const media = await msg.downloadMedia();
         if (!media || !media.data) {
             emit('error', { id: msg.id._serialized, error: 'Media download failed' });
@@ -156,6 +166,8 @@ client.on('message_create', async (msg) => {
         });
     } catch (err) {
         emit('error', { id: msg.id._serialized, error: formatError(err) });
+    } finally {
+        emitUnreadFailure(chatId, await tryMarkChatUnread(client, chatId));
     }
 });
 
@@ -168,11 +180,10 @@ rl.on('line', async (line) => {
         const cmd = JSON.parse(line);
 
         if (cmd.action === 'send') {
-            const { to, text, replyTo, messageId, quotedMessageId } = cmd;
-            const quoted = replyTo || messageId || quotedMessageId;
+            const { to } = cmd;
             try {
-                const options = quoted ? { quotedMessageId: quoted } : undefined;
-                await client.sendMessage(to, text, options);
+                const { unreadError } = await sendMessage(client, cmd);
+                emitUnreadFailure(to, unreadError);
                 emit('sent', { to, success: true });
             } catch (err) {
                 emit('sent', { to, success: false, error: formatError(err) });

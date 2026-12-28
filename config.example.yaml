@@ -2,7 +2,7 @@ phone_number: "+49123456789"
 send_to_self: true
 
 models:
-  transcription: "handy-computer/cohere-transcribe-2.0-nano-gguf:Q8_0"  # Cohere Transcribe 2 Nano (transcribe.cpp), GGUF
+  transcription: "handy-computer/cohere-transcribe-2.0-nano-gguf:Q8_0"  # Cohere Transcribe 2 Nano (transcribe.cpp), GGUF; uses --style clean
   summarization: "gemma3:4b"  # Gemma 3 4B; use hf.co/LiquidAI/LFM3-1.7B-GGUF:Q5_K_M on a 3.8 GB Pi
   normalization: "hf.co/superwhisper/s1-mini-GGUF:Q4_K_M"  # S1-mini normalizer; needs api.provider "ollama"
   language: "de"  # Required for Canary: it has no language detection. Whisper models detect on their own.

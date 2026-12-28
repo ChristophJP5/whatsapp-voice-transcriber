@@ -94,6 +94,12 @@ renamed the internal serialized message id from `id._serialized` to `id.$1`.
 Older versions pass `undefined` into the media download and every voice note
 fails with the opaque `Bridge error: {'error': 'r'}`.
 
+Voice-message chats are marked unread after the audio is downloaded, and
+transcript replies are sent with `sendSeen: false` and then mark their chat
+unread again. This keeps both the original voice message and the transcript
+highlighted as unread in WhatsApp. If marking unread fails, the transcript is
+still delivered and the bridge logs the failure as a status event.
+
 ## Transcription Models
 
 The `models.transcription` value accepts:
@@ -106,6 +112,11 @@ The `models.transcription` value accepts:
   or `handy-computer/canary-180m-flash-gguf`, optionally with a quant suffix
   like `handy-computer/cohere-transcribe-2.0-nano-gguf:Q8_0` (default without
   suffix: `Q4_K_M`)
+
+Cohere Transcribe 2 models run with `--style clean`, which removes fillers and
+repetitions instead of emitting the CLI's default verbatim transcript. Canary
+models do not receive the flag because `transcribe-cli` only supports it for
+the Cohere family.
 
 ## Prompts
 
