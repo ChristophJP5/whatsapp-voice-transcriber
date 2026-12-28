@@ -32,7 +32,7 @@ models/
 
 # Node.js
 node_modules/
-package-lock.json
+.wwebjs_cache/
 
 # OS
 .DS_Store

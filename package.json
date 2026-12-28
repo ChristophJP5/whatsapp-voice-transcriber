@@ -1,19 +1,14 @@
 {
   "name": "whatsapp-voice-transcriber",
   "version": "1.0.0",
-  "description": "Local macOS tool that automatically transcribes incoming WhatsApp voice messages and replies with a structured summary + full transcription.",
-  "main": "index.js",
-  "directories": {
-    "doc": "docs",
-    "test": "tests"
-  },
+  "description": "Local tool that automatically transcribes incoming WhatsApp voice messages and replies with a structured summary + full transcription.",
   "scripts": {
     "start": "node src/integrations/wa-bridge.js",
     "test": "python3 -m pytest tests/ -v"
   },
   "keywords": [],
   "author": "",
-  "license": "ISC",
+  "license": "MIT",
   "dependencies": {
     "mime-types": "^3.0.2",
     "puppeteer": "^24.42.0",
