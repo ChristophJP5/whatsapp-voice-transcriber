@@ -2,6 +2,8 @@ import sys
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
+import pytest
+
 from src.transcription import WhisperTranscriber
 
 
@@ -712,3 +714,132 @@ def test_canary_repo_without_quant_uses_default_gguf(monkeypatch):
 
     assert path == "/models/canary-180m-flash-Q4_K_M.gguf"
     assert captured["repo_id"] == "handy-computer/canary-180m-flash-gguf"
+
+
+def bare_transcriber(model_name):
+    transcriber = WhisperTranscriber.__new__(WhisperTranscriber)
+    transcriber.model_name = model_name
+    transcriber._model = None
+    transcriber._backend = None
+    return transcriber
+
+
+def test_load_model_uses_canary_backend():
+    transcriber = bare_transcriber("handy-computer/canary-180m-flash-gguf")
+    transcriber._resolve_canary_model_path = lambda: "/models/canary.gguf"
+
+    transcriber._load_model()
+
+    assert transcriber._model == "/models/canary.gguf"
+    assert transcriber._backend == "canary"
+
+
+def test_load_model_wraps_canary_resolution_failures():
+    transcriber = bare_transcriber("handy-computer/canary-180m-flash-gguf")
+
+    def fail():
+        raise FileNotFoundError("missing gguf")
+
+    transcriber._resolve_canary_model_path = fail
+
+    with pytest.raises(RuntimeError, match="Failed to resolve Canary model"):
+        transcriber._load_model()
+
+
+def test_load_model_reports_missing_qwen_asr_package():
+    transcriber = bare_transcriber("Qwen/Qwen3-ASR-0.6B")
+
+    def fail():
+        raise ImportError("No module named qwen_asr")
+
+    transcriber._load_qwen_asr_model = fail
+
+    with pytest.raises(RuntimeError, match="Qwen ASR backend not installed"):
+        transcriber._load_model()
+
+
+def test_load_model_wraps_qwen_asr_failures():
+    transcriber = bare_transcriber("Qwen/Qwen3-ASR-0.6B")
+
+    def fail():
+        raise ValueError("bad checkpoint")
+
+    transcriber._load_qwen_asr_model = fail
+
+    with pytest.raises(RuntimeError, match="Failed to load Qwen ASR model"):
+        transcriber._load_model()
+
+
+def test_load_model_reports_missing_faster_whisper_without_fallback():
+    transcriber = bare_transcriber("small")
+
+    def fail():
+        raise ImportError("No module named faster_whisper")
+
+    transcriber._load_faster_whisper_model = fail
+
+    with pytest.raises(RuntimeError, match="faster-whisper not installed"):
+        transcriber._load_model()
+
+
+def test_load_model_wraps_faster_whisper_failures_without_fallback():
+    transcriber = bare_transcriber("small")
+
+    def fail():
+        raise RuntimeError("cuda oom")
+
+    transcriber._load_faster_whisper_model = fail
+
+    with pytest.raises(RuntimeError, match="with faster-whisper: cuda oom"):
+        transcriber._load_model()
+
+
+def test_load_model_falls_back_to_transformers_for_custom_models():
+    transcriber = bare_transcriber("org/custom-whisper")
+
+    def fail_faster_whisper():
+        raise ImportError("No module named faster_whisper")
+
+    def load_transformers():
+        transcriber._model = "transformers-model"
+        transcriber._backend = "transformers"
+
+    transcriber._load_faster_whisper_model = fail_faster_whisper
+    transcriber._load_transformers_model = load_transformers
+
+    transcriber._load_model()
+
+    assert transcriber._model == "transformers-model"
+    assert transcriber._backend == "transformers"
+
+
+def test_load_model_reports_missing_transformers_package():
+    transcriber = bare_transcriber("org/custom-whisper")
+
+    def fail_faster_whisper():
+        raise ImportError("No module named faster_whisper")
+
+    def fail_transformers():
+        raise ImportError("No module named transformers")
+
+    transcriber._load_faster_whisper_model = fail_faster_whisper
+    transcriber._load_transformers_model = fail_transformers
+
+    with pytest.raises(RuntimeError, match="Transformers backend not installed"):
+        transcriber._load_model()
+
+
+def test_load_model_wraps_both_backend_failures():
+    transcriber = bare_transcriber("org/custom-whisper")
+
+    def fail_faster_whisper():
+        raise RuntimeError("fw exploded")
+
+    def fail_transformers():
+        raise RuntimeError("tf exploded")
+
+    transcriber._load_faster_whisper_model = fail_faster_whisper
+    transcriber._load_transformers_model = fail_transformers
+
+    with pytest.raises(RuntimeError, match="fw exploded; tf exploded"):
+        transcriber._load_model()

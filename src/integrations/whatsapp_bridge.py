@@ -15,6 +15,20 @@ class WhatsAppBridge:
     Python wrapper around the Node.js whatsapp-web.js bridge.
     Communicates via JSON lines over stdin/stdout.
     """
+
+    _EVENT_HANDLERS = {
+        "qr": "_handle_qr_event",
+        "authenticated": "_handle_authenticated_event",
+        "auth_failure": "_handle_auth_failure_event",
+        "ready": "_handle_ready_event",
+        "disconnected": "_handle_disconnected_event",
+        "voice_message": "_handle_voice_message_event",
+        "audio_downloaded": "_handle_audio_downloaded_event",
+        "sent": "_handle_sent_event",
+        "error": "_handle_error_event",
+        "status": "_handle_status_event",
+        "startup": "_handle_startup_event",
+    }
     
     def __init__(self, 
                  temp_dir: str = "./temp",
@@ -113,104 +127,125 @@ class WhatsAppBridge:
     def _read_loop(self):
         """Read JSON lines from stdout."""
         for line in self._process.stdout:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                payload = json.loads(line)
-                self._handle_event(payload)
-            except json.JSONDecodeError:
-                logger.warning(f"Invalid JSON from bridge: {line[:200]}")
-            except Exception as e:
-                logger.error(f"Error handling event: {e}")
-    
+            self._handle_line(line)
+
+    def _handle_line(self, line: str):
+        line = line.strip()
+        if not line:
+            return
+        try:
+            payload = json.loads(line)
+        except json.JSONDecodeError:
+            logger.warning(f"Invalid JSON from bridge: {line[:200]}")
+            return
+        try:
+            self._handle_event(payload)
+        except Exception as e:
+            logger.error(f"Error handling event: {e}")
+
     def _stderr_loop(self):
         """Read stderr for debug logging."""
         for line in self._process.stderr:
             line = line.strip()
             if line:
                 logger.info(f"[Node] {line}")
-    
+
     def _handle_event(self, payload: dict):
         event = payload.get("event")
         data = payload.get("data", {})
-        
-        if event == "qr":
-            qr = data.get("qr_ascii") or data.get("qr", "")
-            logger.info("QR code received — scan with WhatsApp")
-            if self.on_qr:
-                self.on_qr(qr)
-        
-        elif event == "authenticated":
-            logger.info("WhatsApp authenticated")
-        
-        elif event == "auth_failure":
-            logger.error(f"Auth failure: {data.get('message')}")
-        
-        elif event == "ready":
-            logger.info("WhatsApp ready")
-            self._ready.set()
-            if self.on_ready:
-                self.on_ready()
-        
-        elif event == "disconnected":
-            logger.warning(f"WhatsApp disconnected: {data.get('reason')}")
-            self._ready.clear()
-        
-        elif event == "voice_message":
-            logger.info(f"Voice message from {data.get('from')}")
-        
-        elif event == "audio_downloaded":
-            filepath = data.get("filepath")
-            chat_id = data.get("chatId") or data.get("sender")
-            sender = data.get("sender") or chat_id
-            msg_id = data.get("messageId")
-            logger.info(f"Audio downloaded: {filepath} from {sender} in chat {chat_id}")
-            if self.on_voice_message:
-                try:
-                    self.on_voice_message(filepath, chat_id, sender, msg_id)
-                except TypeError:
-                    try:
-                        self.on_voice_message(filepath, chat_id, sender)
-                    except TypeError:
-                        self.on_voice_message(filepath, chat_id)
-        
-        elif event == "sent":
-            if data.get("success"):
-                logger.info(f"Message sent to {data.get('to')}")
-            else:
-                logger.error(f"Failed to send to {data.get('to')}: {data.get('error')}")
-        
-        elif event == "error":
-            logger.error(f"Bridge error: {data}")
-        
-        elif event == "status":
-            logger.info(f"Bridge status: {data}")
+        handler_name = self._EVENT_HANDLERS.get(event)
+        if handler_name is None:
+            return
+        getattr(self, handler_name)(data)
 
-        elif event == "startup":
-            logger.info(f"Bridge startup: {data}")
-    
+    def _handle_qr_event(self, data: dict):
+        qr = data.get("qr_ascii") or data.get("qr", "")
+        logger.info("QR code received — scan with WhatsApp")
+        if self.on_qr:
+            self.on_qr(qr)
+
+    def _handle_authenticated_event(self, data: dict):
+        logger.info("WhatsApp authenticated")
+
+    def _handle_auth_failure_event(self, data: dict):
+        logger.error(f"Auth failure: {data.get('message')}")
+
+    def _handle_ready_event(self, data: dict):
+        logger.info("WhatsApp ready")
+        self._ready.set()
+        if self.on_ready:
+            self.on_ready()
+
+    def _handle_disconnected_event(self, data: dict):
+        logger.warning(f"WhatsApp disconnected: {data.get('reason')}")
+        self._ready.clear()
+
+    def _handle_voice_message_event(self, data: dict):
+        logger.info(f"Voice message from {data.get('from')}")
+
+    def _handle_audio_downloaded_event(self, data: dict):
+        filepath = data.get("filepath")
+        chat_id = data.get("chatId") or data.get("sender")
+        sender = data.get("sender") or chat_id
+        msg_id = data.get("messageId")
+        logger.info(f"Audio downloaded: {filepath} from {sender} in chat {chat_id}")
+        self._notify_voice_message(filepath, chat_id, sender, msg_id)
+
+    def _notify_voice_message(self, filepath, chat_id, sender, msg_id):
+        callback = self.on_voice_message
+        if callback is None:
+            return
+        for args in (
+            (filepath, chat_id, sender, msg_id),
+            (filepath, chat_id, sender),
+            (filepath, chat_id),
+        ):
+            try:
+                callback(*args)
+                return
+            except TypeError:
+                continue
+
+    def _handle_sent_event(self, data: dict):
+        if data.get("success"):
+            logger.info(f"Message sent to {data.get('to')}")
+        else:
+            logger.error(f"Failed to send to {data.get('to')}: {data.get('error')}")
+
+    def _handle_error_event(self, data: dict):
+        logger.error(f"Bridge error: {data}")
+
+    def _handle_status_event(self, data: dict):
+        logger.info(f"Bridge status: {data}")
+
+    def _handle_startup_event(self, data: dict):
+        logger.info(f"Bridge startup: {data}")
+
+    def _is_running(self) -> bool:
+        return self._process is not None and self._process.poll() is None
+
+    def _write_command(self, cmd: dict) -> bool:
+        try:
+            self._process.stdin.write(json.dumps(cmd) + "\n")
+            self._process.stdin.flush()
+            return True
+        except Exception as e:
+            logger.error(f"Failed to send command: {e}")
+            return False
+
     def send_message(self, to: str, text: str, reply_to: str = None, message_id: str = None, **kwargs) -> bool:
         """Send a text message, optionally as a reply to an original message."""
         reply_target = reply_to if reply_to is not None else message_id
         if reply_target is None:
             reply_target = kwargs.get("replyTo") or kwargs.get("quoted_message_id")
         with self._lock:
-            if not self._process or self._process.poll() is not None:
+            if not self._is_running():
                 logger.error("Bridge process not running")
                 return False
-            
             cmd = {"action": "send", "to": to, "text": text}
             if reply_target is not None:
                 cmd["replyTo"] = reply_target
-            try:
-                line = json.dumps(cmd) + "\n"
-                self._process.stdin.write(line)
-                self._process.stdin.flush()
-                return True
-            except Exception as e:
-                logger.error(f"Failed to send command: {e}")
-                return False
+            return self._write_command(cmd)
     
     def wait_for_ready(self, timeout: Optional[float] = 60.0) -> bool:
         """Wait for WhatsApp to be ready (after QR scan); None waits forever."""
@@ -221,30 +256,30 @@ class WhatsAppBridge:
 
     def is_alive(self) -> bool:
         """True while the Node bridge process still runs."""
-        return self._process is not None and self._process.poll() is None
+        return self._is_running()
     
     def stop(self):
         """Gracefully stop the bridge."""
         if not self._process:
             return
-        
+        self._request_quit()
+        if self._process.poll() is None:
+            self._force_stop()
+        logger.info("WhatsApp bridge stopped")
+
+    def _request_quit(self):
+        self._write_command({"action": "quit"})
         try:
-            cmd = {"action": "quit"}
-            line = json.dumps(cmd) + "\n"
-            self._process.stdin.write(line)
-            self._process.stdin.flush()
             self._process.wait(timeout=10)
         except Exception:
-            pass
-        
-        if self._process.poll() is None:
-            self._process.terminate()
-            try:
-                self._process.wait(timeout=5)
-            except Exception:
-                self._process.kill()
-        
-        logger.info("WhatsApp bridge stopped")
+            logger.warning("Bridge did not stop within 10s after quit command")
+
+    def _force_stop(self):
+        self._process.terminate()
+        try:
+            self._process.wait(timeout=5)
+        except Exception:
+            self._process.kill()
     
     def __enter__(self):
         self.start()

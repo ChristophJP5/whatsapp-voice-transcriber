@@ -11,10 +11,9 @@
 const { Client, LocalAuth } = require('whatsapp-web.js');
 const QRCode = require('qrcode-terminal');
 const fs = require('fs');
-const path = require('path');
-const mime = require('mime-types');
-const { resolveMessageContext } = require('./message_metadata');
-const { sendMessage, tryMarkChatUnread } = require('./message_actions');
+const readline = require('readline');
+
+const { createCommandHandler, createMessageCreateHandler } = require('./bridge_handlers');
 
 const TEMP_DIR = process.env.WA_TEMP_DIR || './temp';
 const SESSION_DIR = process.env.WA_SESSION_DIR || './.wa-session';
@@ -27,31 +26,6 @@ const SESSION_DIR = process.env.WA_SESSION_DIR || './.wa-session';
 function emit(event, data) {
     const payload = JSON.stringify({ event, data, timestamp: Date.now() });
     console.log(payload);
-}
-
-function formatError(err) {
-    if (err && typeof err === 'object' && typeof err.message === 'string' && err.message.length > 0) {
-        return err.message;
-    }
-
-    if (typeof err === 'string') {
-        return err;
-    }
-
-    try {
-        return JSON.stringify(err);
-    } catch (_) {
-        return String(err);
-    }
-}
-
-function emitUnreadFailure(chatId, unreadError) {
-    if (!unreadError) return;
-    emit('status', {
-        phase: 'mark_unread_failed',
-        chatId,
-        error: formatError(unreadError),
-    });
 }
 
 const client = new Client({
@@ -107,117 +81,32 @@ client.on('disconnected', (reason) => {
     process.exit(0);
 });
 
-client.on('message_create', async (msg) => {
-    const { chatId, sender } = resolveMessageContext(msg);
-
-    // Log every message_create so we can debug self-messages
-    emit('status', {
-        phase: 'message_create_debug',
-        id: msg.id._serialized,
-        from: msg.from,
-        sender,
-        chatId,
-        to: msg.to,
-        fromMe: msg.fromMe,
-        type: msg.type,
-        hasMedia: msg.hasMedia,
-    });
-
-    // Check if it's a voice message (PTT = push-to-talk / voice note)
-    const isVoice = msg.type === 'ptt' || msg.type === 'audio';
-    if (!isVoice) return;
-
-    emit('voice_message', {
-        id: msg.id._serialized,
-        from: msg.from,
-        sender,
-        chatId,
-        to: msg.to,
-        timestamp: msg.timestamp,
-        hasMedia: msg.hasMedia,
-        type: msg.type,
-        fromMe: msg.fromMe,
-    });
-
-    try {
-        if (!msg.hasMedia) {
-            emit('error', { id: msg.id._serialized, error: 'Message has no media' });
-            return;
-        }
-
-        const media = await msg.downloadMedia();
-        if (!media || !media.data) {
-            emit('error', { id: msg.id._serialized, error: 'Media download failed' });
-            return;
-        }
-
-        const ext = mime.extension(media.mimetype) || 'ogg';
-        const filename = `${msg.id.id}.${ext}`;
-        const filepath = path.join(TEMP_DIR, filename);
-
-        fs.writeFileSync(filepath, Buffer.from(media.data, 'base64'));
-
-        emit('audio_downloaded', {
-            messageId: msg.id._serialized,
-            filepath,
-            mimetype: media.mimetype,
-            chatId,
-            sender,
-        });
-    } catch (err) {
-        emit('error', { id: msg.id._serialized, error: formatError(err) });
-    } finally {
-        emitUnreadFailure(chatId, await tryMarkChatUnread(client, chatId));
-    }
+const messageCreateHandler = createMessageCreateHandler({
+    client,
+    emit,
+    tempDir: TEMP_DIR,
 });
+client.on('message_create', messageCreateHandler);
 
 // Handle stdin commands from Python
-const readline = require('readline');
 const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
 
-rl.on('line', async (line) => {
-    try {
-        const cmd = JSON.parse(line);
+async function shutdown() {
+    await client.destroy();
+    process.exit(0);
+}
 
-        if (cmd.action === 'send') {
-            const { to } = cmd;
-            try {
-                const { unreadError } = await sendMessage(client, cmd);
-                emitUnreadFailure(to, unreadError);
-                emit('sent', { to, success: true });
-            } catch (err) {
-                emit('sent', { to, success: false, error: formatError(err) });
-            }
-        }
-
-        if (cmd.action === 'status') {
-            emit('status', {
-                ready: client.info !== undefined,
-                info: client.info ? { wid: client.info.wid._serialized } : null,
-            });
-        }
-
-        if (cmd.action === 'quit') {
-            emit('shutdown', {});
-            await client.destroy();
-            process.exit(0);
-        }
-    } catch (e) {
-        emit('error', { error: 'Invalid command: ' + formatError(e) });
-    }
-});
+rl.on('line', createCommandHandler({ client, emit, shutdown }));
 
 // Graceful shutdown
 process.on('SIGINT', async () => {
     emit('shutdown', {});
-    await client.destroy();
-    process.exit(0);
+    await shutdown();
 });
 
 process.on('SIGTERM', async () => {
     emit('shutdown', {});
-    await client.destroy();
-    process.exit(0);
+    await shutdown();
 });
 
 client.initialize();

@@ -108,27 +108,34 @@ class WhisperTranscriber:
 
     def _load_model(self):
         if self._is_canary_model():
-            try:
-                self._model = self._resolve_canary_model_path()
-                self._backend = "canary"
-                logger.info(f"Loaded ASR model via transcribe.cpp: {self._model}")
-                return
-            except Exception as exc:
-                raise RuntimeError(
-                    f"Failed to resolve Canary model '{self.model_name}': {exc}"
-                ) from exc
-
+            self._load_canary_model()
+            return
         if self._is_qwen_asr_model():
-            try:
-                self._load_qwen_asr_model()
-                return
-            except ImportError as exc:
-                raise RuntimeError("Qwen ASR backend not installed. Run: pip install -U qwen-asr") from exc
-            except Exception as exc:
-                raise RuntimeError(
-                    f"Failed to load Qwen ASR model '{self.model_name}' with qwen-asr: {exc}"
-                ) from exc
+            self._load_qwen_asr_model_with_errors()
+            return
+        self._load_whisper_model_with_fallback()
 
+    def _load_canary_model(self):
+        try:
+            self._model = self._resolve_canary_model_path()
+            self._backend = "canary"
+            logger.info(f"Loaded ASR model via transcribe.cpp: {self._model}")
+        except Exception as exc:
+            raise RuntimeError(
+                f"Failed to resolve Canary model '{self.model_name}': {exc}"
+            ) from exc
+
+    def _load_qwen_asr_model_with_errors(self):
+        try:
+            self._load_qwen_asr_model()
+        except ImportError as exc:
+            raise RuntimeError("Qwen ASR backend not installed. Run: pip install -U qwen-asr") from exc
+        except Exception as exc:
+            raise RuntimeError(
+                f"Failed to load Qwen ASR model '{self.model_name}' with qwen-asr: {exc}"
+            ) from exc
+
+    def _load_whisper_model_with_fallback(self):
         faster_whisper_error = None
 
         try:
@@ -144,17 +151,8 @@ class WhisperTranscriber:
                 ) from exc
 
         if self._should_try_transformers_fallback():
-            try:
-                self._load_transformers_model()
-                return
-            except ImportError as exc:
-                raise RuntimeError(
-                    "Transformers backend not installed. Run: pip install transformers torch"
-                ) from exc
-            except Exception as exc:
-                raise RuntimeError(
-                    f"Failed to load Whisper model '{self.model_name}' with faster-whisper and transformers backends: {faster_whisper_error}; {exc}"
-                ) from exc
+            self._load_transformers_model_with_errors(faster_whisper_error)
+            return
 
         if isinstance(faster_whisper_error, ImportError):
             raise RuntimeError("faster-whisper not installed. Run: pip install faster-whisper") from faster_whisper_error
@@ -162,6 +160,18 @@ class WhisperTranscriber:
         raise RuntimeError(
             f"Failed to load Whisper model '{self.model_name}' with faster-whisper: {faster_whisper_error}"
         ) from faster_whisper_error
+
+    def _load_transformers_model_with_errors(self, faster_whisper_error):
+        try:
+            self._load_transformers_model()
+        except ImportError as exc:
+            raise RuntimeError(
+                "Transformers backend not installed. Run: pip install transformers torch"
+            ) from exc
+        except Exception as exc:
+            raise RuntimeError(
+                f"Failed to load Whisper model '{self.model_name}' with faster-whisper and transformers backends: {faster_whisper_error}; {exc}"
+            ) from exc
 
     def unload(self) -> None:
         if self._model is None:

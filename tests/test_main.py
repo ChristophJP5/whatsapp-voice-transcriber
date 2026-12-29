@@ -2,7 +2,9 @@ import logging
 from pathlib import Path
 from types import SimpleNamespace
 
-from src.main import DaemonApp
+import pytest
+
+from src.main import DaemonApp, process_single
 
 
 class DummyAudioProcessor:
@@ -263,3 +265,135 @@ def test_send_failure_log_does_not_expose_destination(caplog):
 
     assert "Failed to send message" in caplog.text
     assert "49123" not in caplog.text
+
+
+class SingleAudioProcessor:
+    def __init__(self, duration=5):
+        self.duration = duration
+        self.cleaned = []
+
+    def convert_to_wav(self, audio_path):
+        return "/tmp/audio.wav"
+
+    def remove_background_noise(self, wav_path):
+        return wav_path
+
+    def get_duration(self, wav_path):
+        return self.duration
+
+    def cleanup(self, path):
+        self.cleaned.append(path)
+
+
+class SingleTranscriber:
+    def __init__(self, transcription="Hallo Welt", language="de"):
+        self.transcription = transcription
+        self.language = language
+        self.unloaded = False
+        self.max_audio_length_minutes = None
+
+    def transcribe(self, wav_path, max_audio_length_minutes=None):
+        self.max_audio_length_minutes = max_audio_length_minutes
+        return (self.transcription, self.language)
+
+    def unload(self):
+        self.unloaded = True
+
+
+class SingleNormalizer:
+    def __init__(self):
+        self.calls = []
+
+    def normalize(self, transcription):
+        self.calls.append(transcription)
+        return f"Gereinigt: {transcription}"
+
+
+def single_config(max_minutes=10):
+    return SimpleNamespace(
+        behavior={"max_audio_length_minutes": max_minutes},
+        ensure_paths=lambda: None,
+    )
+
+
+def patch_single_builders(monkeypatch, audio_proc, transcriber, normalizer=None):
+    router = SimpleNamespace(resolve_destination=lambda sender: f"dest:{sender}")
+    monkeypatch.setattr("src.main.build_audio_processor", lambda config: audio_proc)
+    monkeypatch.setattr("src.main.build_transcriber", lambda config: transcriber)
+    monkeypatch.setattr("src.main.build_summarizer", lambda config: object())
+    monkeypatch.setattr("src.main.build_optional_normalizer", lambda config: normalizer)
+    monkeypatch.setattr("src.main.build_router", lambda config: router)
+    return router
+
+
+def test_process_single_prints_transcription_and_cleans_up(monkeypatch, capsys):
+    audio_proc = SingleAudioProcessor(duration=5)
+    transcriber = SingleTranscriber()
+    patch_single_builders(monkeypatch, audio_proc, transcriber)
+
+    process_single(single_config(), "input.ogg", "+49111")
+
+    out = capsys.readouterr().out
+    assert "*Transkription:*\nHallo Welt" in out
+    assert "Sender: +49111" in out
+    assert "Destination: dest:+49111" in out
+    assert "Duration: 5.0s" in out
+    assert transcriber.max_audio_length_minutes == 10
+    assert transcriber.unloaded is True
+    assert audio_proc.cleaned == ["/tmp/audio.wav"]
+
+
+def test_process_single_sends_the_normalized_transcript(monkeypatch, capsys):
+    audio_proc = SingleAudioProcessor()
+    transcriber = SingleTranscriber()
+    normalizer = SingleNormalizer()
+    patch_single_builders(monkeypatch, audio_proc, transcriber, normalizer)
+
+    process_single(single_config(), "input.ogg", "+49111")
+
+    out = capsys.readouterr().out
+    assert "Gereinigt: Hallo Welt" in out
+    assert normalizer.calls == ["Hallo Welt"]
+
+
+def test_process_single_rejects_too_long_audio(monkeypatch, capsys):
+    audio_proc = SingleAudioProcessor(duration=700)
+    transcriber = SingleTranscriber()
+    patch_single_builders(monkeypatch, audio_proc, transcriber)
+
+    process_single(single_config(max_minutes=10), "input.ogg", "+49111")
+
+    out = capsys.readouterr().out
+    assert "Audio zu lang (11.7 Min). Maximum: 10 Min." in out
+    assert transcriber.max_audio_length_minutes is None
+    assert transcriber.unloaded is False
+
+
+def test_process_single_reports_empty_transcription(monkeypatch, capsys):
+    audio_proc = SingleAudioProcessor()
+    transcriber = SingleTranscriber(transcription="   ")
+    patch_single_builders(monkeypatch, audio_proc, transcriber)
+
+    process_single(single_config(), "input.ogg", "+49111")
+
+    out = capsys.readouterr().out
+    assert "Keine Sprache erkannt." in out
+    assert transcriber.unloaded is True
+
+
+def test_process_single_propagates_processing_failure(monkeypatch, caplog):
+    class BrokenAudioProcessor(SingleAudioProcessor):
+        def convert_to_wav(self, audio_path):
+            raise RuntimeError("ffmpeg missing")
+
+    patch_single_builders(
+        monkeypatch,
+        BrokenAudioProcessor(),
+        SingleTranscriber(),
+    )
+
+    with caplog.at_level(logging.ERROR):
+        with pytest.raises(RuntimeError, match="ffmpeg missing"):
+            process_single(single_config(), "input.ogg", "+49111")
+
+    assert "Processing failed: ffmpeg missing" in caplog.text

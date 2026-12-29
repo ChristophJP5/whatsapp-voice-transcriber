@@ -4,6 +4,7 @@ import signal
 import sys
 import time
 from pathlib import Path
+from typing import Optional
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -63,43 +64,58 @@ def build_router(config: Config) -> Router:
         own_number=config.phone_number,
     )
 
+
+def build_audio_processor(config: Config) -> AudioProcessor:
+    return AudioProcessor(
+        config.paths.get("temp_dir", "./temp"),
+        deep_filter_binary=config.deep_filter_binary,
+        remove_background_noise=config.remove_background_noise,
+    )
+
+
+def build_transcriber(config: Config) -> RetryableTranscriber:
+    return RetryableTranscriber(
+        WhisperTranscriber(
+            model_name=config.models.get("transcription", "large-v3"),
+            chunk_length_minutes=config.behavior.get("chunk_length_minutes", 5.0),
+            language=config.language,
+        ),
+        max_attempts=config.behavior.get("retry_attempts", 3),
+    )
+
+
+def build_summarizer(config: Config) -> RetryableSummarizer:
+    return RetryableSummarizer(
+        Summarizer(
+            api_base=config.api.get("base_url", "http://localhost:11434/v1"),
+            api_key=config.api.get("api_key", ""),
+            model=config.api.get("model", config.models.get("summarization", "llama3")),
+            prompt=config.get_prompt("summarization"),
+            provider=config.api.get("provider", "openai-compatible"),
+            keep_alive=config.api.get("keep_alive"),
+        ),
+        max_attempts=config.behavior.get("retry_attempts", 3),
+    )
+
+
+def build_optional_normalizer(config: Config) -> Optional[RetryableNormalizer]:
+    if not config.normalize_transcription:
+        logger.info("Transcription normalization disabled by config; sending the raw transcript")
+        return None
+    return RetryableNormalizer(
+        build_normalizer(config),
+        max_attempts=config.behavior.get("retry_attempts", 3),
+    )
+
+
 class DaemonApp:
     def __init__(self, config: Config):
         self.config = config
         config.ensure_paths()
-        
-        self.audio_proc = AudioProcessor(
-            config.paths.get("temp_dir", "./temp"),
-            deep_filter_binary=config.deep_filter_binary,
-            remove_background_noise=config.remove_background_noise,
-        )
-        self.transcriber = RetryableTranscriber(
-            WhisperTranscriber(
-                model_name=config.models.get("transcription", "large-v3"),
-                chunk_length_minutes=config.behavior.get("chunk_length_minutes", 5.0),
-                language=config.language,
-            ),
-            max_attempts=config.behavior.get("retry_attempts", 3),
-        )
-        self.summarizer = RetryableSummarizer(
-            Summarizer(
-                api_base=config.api.get("base_url", "http://localhost:11434/v1"),
-                api_key=config.api.get("api_key", ""),
-                model=config.api.get("model", config.models.get("summarization", "llama3")),
-                prompt=config.get_prompt("summarization"),
-                provider=config.api.get("provider", "openai-compatible"),
-                keep_alive=config.api.get("keep_alive"),
-            ),
-            max_attempts=config.behavior.get("retry_attempts", 3),
-        )
-        self.normalizer = None
-        if config.normalize_transcription:
-            self.normalizer = RetryableNormalizer(
-                build_normalizer(config),
-                max_attempts=config.behavior.get("retry_attempts", 3),
-            )
-        else:
-            logger.info("Transcription normalization disabled by config; sending the raw transcript")
+        self.audio_proc = build_audio_processor(config)
+        self.transcriber = build_transcriber(config)
+        self.summarizer = build_summarizer(config)
+        self.normalizer = build_optional_normalizer(config)
         logger.info(f"PROMPT: {config.get_prompt('summarization')}")
         self.router = build_router(config)
         
@@ -255,55 +271,42 @@ class DaemonApp:
         
         return 0
 
+def _print_single_result(transcription, language, duration, sender, destination):
+    print("=" * 60)
+    print(f"Sender: {sender}")
+    print(f"Destination: {destination}")
+    print(f"Language: {language}")
+    print(f"Duration: {duration:.1f}s")
+    print("=" * 60)
+    print("\n".join(["*Transkription:*", transcription]))
+    print("=" * 60)
+    print("[MOCK SEND to {}]".format(destination))
+
+
 def process_single(config: Config, audio_path: str, sender: str):
     """Process a single audio file (CLI demo mode)."""
     config.ensure_paths()
-    
-    audio_proc = AudioProcessor(
-        config.paths.get("temp_dir", "./temp"),
-        deep_filter_binary=config.deep_filter_binary,
-        remove_background_noise=config.remove_background_noise,
-    )
-    transcriber = RetryableTranscriber(
-        WhisperTranscriber(
-            model_name=config.models.get("transcription", "large-v3"),
-            chunk_length_minutes=config.behavior.get("chunk_length_minutes", 5.0),
-            language=config.language,
-        ),
-        max_attempts=config.behavior.get("retry_attempts", 3),
-    )
-    summarizer = RetryableSummarizer(
-        Summarizer(
-            api_base=config.api.get("base_url", "http://localhost:11434/v1"),
-            api_key=config.api.get("api_key", ""),
-            model=config.api.get("model", config.models.get("summarization", "llama3")),
-            prompt=config.get_prompt("summarization"),
-            provider=config.api.get("provider", "openai-compatible"),
-            keep_alive=config.api.get("keep_alive"),
-        ),
-        max_attempts=config.behavior.get("retry_attempts", 3),
-    )
-    normalizer = None
-    if config.normalize_transcription:
-        normalizer = RetryableNormalizer(
-            build_normalizer(config),
-            max_attempts=config.behavior.get("retry_attempts", 3),
-        )
+    audio_proc = build_audio_processor(config)
+    transcriber = build_transcriber(config)
+    build_summarizer(config)
+    normalizer = build_optional_normalizer(config)
     router = build_router(config)
-    
+
     try:
         wav_path = audio_proc.convert_to_wav(audio_path)
         wav_path = audio_proc.remove_background_noise(wav_path)
         duration = audio_proc.get_duration(wav_path)
-        
+
         max_minutes = config.behavior.get("max_audio_length_minutes", 10)
         if duration > max_minutes * 60:
             print(f"Audio zu lang ({duration/60:.1f} Min). Maximum: {max_minutes} Min.")
             return
-        
-        transcription, language = transcriber.transcribe(wav_path, max_audio_length_minutes=max_minutes)
+
+        transcription, language = transcriber.transcribe(
+            wav_path, max_audio_length_minutes=max_minutes
+        )
         transcriber.unload()
-        
+
         if not transcription.strip():
             print("Keine Sprache erkannt.")
             return
@@ -311,22 +314,15 @@ def process_single(config: Config, audio_path: str, sender: str):
         if normalizer is not None:
             transcription = normalizer.normalize(transcription)
 
-        parts = ["*Transkription:*", transcription]
-        
-        destination = router.resolve_destination(sender)
-        
-        print("=" * 60)
-        print(f"Sender: {sender}")
-        print(f"Destination: {destination}")
-        print(f"Language: {language}")
-        print(f"Duration: {duration:.1f}s")
-        print("=" * 60)
-        print("\n".join(parts))
-        print("=" * 60)
-        print("[MOCK SEND to {}]".format(destination))
-        
+        _print_single_result(
+            transcription,
+            language,
+            duration,
+            sender,
+            router.resolve_destination(sender),
+        )
         audio_proc.cleanup(wav_path)
-    
+
     except Exception as e:
         logger.error(f"Processing failed: {e}", exc_info=True)
         raise
