@@ -271,16 +271,15 @@ class DaemonApp:
         
         return 0
 
-def _print_single_result(transcription, language, duration, sender, destination):
+def _print_single_result(transcription, language, duration, sender):
     print("=" * 60)
     print(f"Sender: {sender}")
-    print(f"Destination: {destination}")
     print(f"Language: {language}")
     print(f"Duration: {duration:.1f}s")
     print("=" * 60)
     print("\n".join(["*Transkription:*", transcription]))
     print("=" * 60)
-    print("[MOCK SEND to {}]".format(destination))
+    print("[MOCK SEND]")
 
 
 def process_single(config: Config, audio_path: str, sender: str):
@@ -290,7 +289,6 @@ def process_single(config: Config, audio_path: str, sender: str):
     transcriber = build_transcriber(config)
     build_summarizer(config)
     normalizer = build_optional_normalizer(config)
-    router = build_router(config)
 
     try:
         wav_path = audio_proc.convert_to_wav(audio_path)
@@ -314,13 +312,7 @@ def process_single(config: Config, audio_path: str, sender: str):
         if normalizer is not None:
             transcription = normalizer.normalize(transcription)
 
-        _print_single_result(
-            transcription,
-            language,
-            duration,
-            sender,
-            router.resolve_destination(sender),
-        )
+        _print_single_result(transcription, language, duration, sender)
         audio_proc.cleanup(wav_path)
 
     except Exception as e:

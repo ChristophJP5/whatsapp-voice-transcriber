@@ -336,7 +336,8 @@ def test_process_single_prints_transcription_and_cleans_up(monkeypatch, capsys):
     out = capsys.readouterr().out
     assert "*Transkription:*\nHallo Welt" in out
     assert "Sender: +49111" in out
-    assert "Destination: dest:+49111" in out
+    assert "Destination" not in out
+    assert "dest:+49111" not in out
     assert "Duration: 5.0s" in out
     assert transcriber.max_audio_length_minutes == 10
     assert transcriber.unloaded is True
