@@ -11,8 +11,17 @@
   "license": "MIT",
   "dependencies": {
     "mime-types": "^3.0.2",
-    "puppeteer": "^24.42.0",
+    "puppeteer": "26.3.0",
     "qrcode-terminal": "^0.12.0",
     "whatsapp-web.js": "^1.34.8"
+  },
+  "overrides": {
+    "puppeteer": "26.3.0",
+    "puppeteer-core": "26.3.0",
+    "@puppeteer/browsers": "3.3.3",
+    "archiver": "8.0.0",
+    "unzipper": "0.12.5",
+    "readdir-glob": "4.0.1",
+    "minimatch": "11.0.30"
   }
 }
