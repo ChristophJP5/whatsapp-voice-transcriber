@@ -133,6 +133,18 @@ services/              # systemd and launchd units
 tests/                 # Python and Node tests
 ```
 
+## Disclaimer and Privacy
+
+This project drives WhatsApp through `whatsapp-web.js`, which automates
+WhatsApp Web over an unofficial interface. It is not affiliated with or
+endorsed by WhatsApp or Meta, and using it can lead to your number being
+blocked. Use it at your own risk.
+
+Audio files, transcripts, and model data stay on your machine. The only
+network requests are the model downloads you trigger. `.wa-session/` contains
+live WhatsApp session credentials; keep the directory private and never commit
+it.
+
 ## License
 
 MIT
